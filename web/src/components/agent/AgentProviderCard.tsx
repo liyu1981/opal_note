@@ -65,6 +65,7 @@ function AgentProviderCard() {
   const [confirmRemove, setConfirmRemove] = useState(false);
   /** True while the user is overwriting an existing configuration. */
   const [replacing, setReplacing] = useState(false);
+  const [refreshBusy, setRefreshBusy] = useState(false);
 
   const stored = info?.stored ?? null;
   const envelope = storedEnvelope(info);
@@ -193,12 +194,13 @@ function AgentProviderCard() {
   const refreshModels = useCallback(async () => {
     setMessage(null);
     setError(null);
-    const info = useAtomValue(agentInfoAtom);
-    if (!info?.stored) {
-      setMessage("No provider configuration found.");
-      return;
-    }
+    setRefreshBusy(true);
     try {
+      const info = useAtomValue(agentInfoAtom);
+      if (!info?.stored) {
+        setMessage("No provider configuration found.");
+        return;
+      }
       const saved = await refreshProviderModels(info, true);
       await syncProvider(saved);
       const count = saved.models.length;
@@ -211,6 +213,8 @@ function AgentProviderCard() {
       setError(
         cause instanceof Error ? cause.message : "Could not refresh models",
       );
+    } finally {
+      setRefreshBusy(false);
     }
   }, []);
 
@@ -267,7 +271,7 @@ function AgentProviderCard() {
           <button
             type="button"
             className={button}
-            disabled={busy}
+            disabled={busy || refreshBusy}
             onClick={() => void refreshModels().catch(() => undefined)}
           >
             Refresh models
