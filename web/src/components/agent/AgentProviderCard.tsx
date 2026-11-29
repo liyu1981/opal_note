@@ -194,21 +194,31 @@ function AgentProviderCard() {
   const refreshModels = useCallback(async () => {
     setMessage(null);
     setError(null);
+    if (!info?.stored) {
+      setMessage("No provider configuration found.");
+      return;
+    }
     setRefreshBusy(true);
     try {
-      const info = useAtomValue(agentInfoAtom);
-      if (!info?.stored) {
-        setMessage("No provider configuration found.");
-        return;
-      }
+      // `info` comes from the atom read at the top of the component; reading it
+      // here would be a hook call outside render (React error #321).
+      const before = info.models;
       const saved = await refreshProviderModels(info, true);
       await syncProvider(saved);
-      const count = saved.models.length;
-      setMessage(
-        count > 0
-          ? `Refreshed ${count} model${count === 1 ? "" : "s"} from the endpoint.`
-          : "No models available from the endpoint.",
-      );
+      const after = saved.models;
+      if (after.length === 0) {
+        setError(
+          "The endpoint returned no models, or could not be reached.",
+        );
+      } else if (JSON.stringify(before) === JSON.stringify(after)) {
+        setMessage(
+          `Models unchanged — ${after.length} available at this endpoint.`,
+        );
+      } else {
+        setMessage(
+          `Refreshed — ${after.length} model${after.length === 1 ? "" : "s"} available at this endpoint.`,
+        );
+      }
     } catch (cause) {
       setError(
         cause instanceof Error ? cause.message : "Could not refresh models",
@@ -216,7 +226,7 @@ function AgentProviderCard() {
     } finally {
       setRefreshBusy(false);
     }
-  }, []);
+  }, [info]);
 
   const remove = useCallback(async () => {
     setBusy(true);

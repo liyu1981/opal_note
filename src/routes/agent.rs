@@ -30,8 +30,10 @@ pub const AGENT_KEY_HEADER: &str = "x-opalnote-agent-key";
 const STREAM_CHANNEL: usize = 16;
 /// Largest request body forwarded upstream (chat payloads, not uploads).
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
-/// Models a configuration may advertise.
-const MAX_MODELS: usize = 100;
+/// Models a configuration may advertise. OpenRouter alone publishes several
+/// hundred, so this is a sanity bound rather than a product limit; truncating
+/// lower silently shipped a stale catalogue to the picker.
+const MAX_MODELS: usize = 4096;
 
 #[derive(Serialize)]
 pub struct AgentInfo {
@@ -175,10 +177,19 @@ pub async fn proxy(
     let api_key = match decrypt_for_request(&config, &headers) {
         Ok(key) => key,
         Err(message) => {
-            // A locked proxy is the one failure a user can fix in the UI, so say
-            // plainly which request needed a key and was turned away.
-            tracing::warn!(path = %path, %message, "agent request rejected");
-            return Err(AppError::AgentLocked(message));
+            // The model catalogue is metadata, not a credential-bearing call:
+            // forward it without the upstream key so Settings can refresh the
+            // list while the provider is still locked. OpenRouter's `/models`
+            // is public, and a provider that does require auth answers with its
+            // own 401, which is relayed verbatim.
+            if path == "models" {
+                None
+            } else {
+                // A locked proxy is the one failure a user can fix in the UI, so
+                // say plainly which request needed a key and was turned away.
+                tracing::warn!(path = %path, %message, "agent request rejected");
+                return Err(AppError::AgentLocked(message));
+            }
         }
     };
     tracing::info!(

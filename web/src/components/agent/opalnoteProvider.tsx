@@ -202,11 +202,14 @@ function sameModels(left: string[], right: string[]): boolean {
 
 /**
  * A stored provider needs the upstream model list for ReAgent's picker, and the
- * browser is the only side that can fetch it: the proxy needs the derived key.
+ * browser is the only side that can fetch it (the CSP keeps the picker on the
+ * proxy).
  *
  * Repairs a row saved without models (older saves, or an endpoint that answered
  * before the provider existed), and — with `force` — refreshes the list after
- * the endpoint changes so stale ids cannot be sent upstream.
+ * the endpoint changes so stale ids cannot be sent upstream. The model
+ * catalogue is metadata, so this works while the provider is still locked: the
+ * proxy forwards `/models` without the credential.
  */
 export async function refreshProviderModels(
   info: AgentInfo,
@@ -217,11 +220,10 @@ export async function refreshProviderModels(
   if (!stored) return info;
   if (!force && stored.models.length > 0) return info;
   // Setup passes the key it derived from the password just typed; every other
-  // caller uses the tab's current unlock key.
+  // caller uses the tab's current unlock key. A missing key is fine here — the
+  // proxy serves `/models` without it.
   const key =
     keyOverride === undefined ? store.get(agentUnlockAtom).key : keyOverride;
-  // A locked provider cannot be asked: the key is what unlocks the upstream.
-  if (storedEnvelope(info) && !key) return info;
   const models = await listProxyModels(key);
   if (models.length === 0 || sameModels(models, stored.models)) return info;
   try {
