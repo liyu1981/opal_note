@@ -151,10 +151,11 @@ function AgentProviderCard() {
         lockProvider();
       }
       // The upstream list is the authority for the picker; fetch it now that the
-      // provider exists, and refresh it whenever the endpoint changed.
+      // provider exists, and refresh it whenever the config is saved so the
+      // model list stays current.
       const saved = await refreshProviderModels(
         connected,
-        endpointChanged || connected.models.length === 0,
+        true,
         derivedKey,
       );
       await syncProvider(saved);
@@ -188,6 +189,30 @@ function AgentProviderCard() {
     resetForm,
     stored?.base_url,
   ]);
+
+  const refreshModels = useCallback(async () => {
+    setMessage(null);
+    setError(null);
+    const info = useAtomValue(agentInfoAtom);
+    if (!info?.stored) {
+      setMessage("No provider configuration found.");
+      return;
+    }
+    try {
+      const saved = await refreshProviderModels(info, true);
+      await syncProvider(saved);
+      const count = saved.models.length;
+      setMessage(
+        count > 0
+          ? `Refreshed ${count} model${count === 1 ? "" : "s"} from the endpoint.`
+          : "No models available from the endpoint.",
+      );
+    } catch (cause) {
+      setError(
+        cause instanceof Error ? cause.message : "Could not refresh models",
+      );
+    }
+  }, []);
 
   const remove = useCallback(async () => {
     setBusy(true);
@@ -238,6 +263,14 @@ function AgentProviderCard() {
             }}
           >
             Set up a new configuration
+          </button>
+          <button
+            type="button"
+            className={button}
+            disabled={busy}
+            onClick={() => void refreshModels().catch(() => undefined)}
+          >
+            Refresh models
           </button>
           <button
             type="button"
