@@ -398,27 +398,64 @@ pub const NOTEBOOK_GIT_CREATE: &str = r#":create notebook_git {
 }"#;
 
 pub const NOTEBOOK_GIT_GET: &str = r#"
-?[notebook, enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at] :=
-    *notebook_git{notebook, enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at},
+?[notebook, enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at, remote_url, remote_username, remote_token_encrypted] :=
+    *notebook_git{notebook, enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at, remote_url, remote_username, remote_token_encrypted},
     notebook = $notebook
 "#;
 
 pub const NOTEBOOK_GIT_LIST_ENABLED: &str = r#"
-?[notebook, enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at] :=
-    *notebook_git{notebook, enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at},
+?[notebook, enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at, remote_url, remote_username, remote_token_encrypted] :=
+    *notebook_git{notebook, enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at, remote_url, remote_username, remote_token_encrypted},
     enabled = $enabled
 "#;
 
 pub const NOTEBOOK_GIT_PUT: &str = r#"
-?[notebook, enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at] <-
-    [[$notebook, $enabled, $git_user_name, $git_user_email, $interval_minutes, $last_commit_at, $last_commit_sha, $updated_at]]
-:put notebook_git {notebook => enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at}
+?[notebook, enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at, remote_url, remote_username, remote_token_encrypted] <-
+    [[$notebook, $enabled, $git_user_name, $git_user_email, $interval_minutes, $last_commit_at, $last_commit_sha, $updated_at, $remote_url, $remote_username, $remote_token_encrypted]]
+:put notebook_git {notebook => enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at, remote_url, remote_username, remote_token_encrypted}
 "#;
 
 pub const NOTEBOOK_GIT_DELETE: &str = r#"
 ?[notebook] := *notebook_git{notebook}, notebook = $notebook
 :rm notebook_git {notebook}
 "#;
+
+// Migration v3: add remote columns to notebook_git.
+pub const NOTEBOOK_GIT_V2_CREATE: &str = r#":create notebook_git_v2 {
+    notebook: String => enabled: Bool,
+                        git_user_name: String,
+                        git_user_email: String,
+                        interval_minutes: Int,
+                        last_commit_at: Float,
+                        last_commit_sha: String,
+                        updated_at: Float,
+                        remote_url: String,
+                        remote_username: String,
+                        remote_token_encrypted: String
+}"#;
+
+pub const NOTEBOOK_GIT_V2_COPY: &str = r#"
+?[notebook, enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at, remote_url, remote_username, remote_token_encrypted] :=
+    *notebook_git{notebook, enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at},
+    remote_url = "",
+    remote_username = "",
+    remote_token_encrypted = ""
+:put notebook_git_v2 {notebook => enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at, remote_url, remote_username, remote_token_encrypted}
+"#;
+
+// Migration v3 final relation: notebook_git with remote columns.
+pub const NOTEBOOK_GIT_V3_CREATE: &str = r#":create notebook_git {
+    notebook: String => enabled: Bool,
+                        git_user_name: String,
+                        git_user_email: String,
+                        interval_minutes: Int,
+                        last_commit_at: Float,
+                        last_commit_sha: String,
+                        updated_at: Float,
+                        remote_url: String,
+                        remote_username: String,
+                        remote_token_encrypted: String
+}"#;
 
 // ---- migration bookkeeping (`opalnote.db`, see `src/migrations.rs`) --------
 

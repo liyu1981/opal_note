@@ -41,6 +41,22 @@ const MIGRATIONS: &[crate::migrations::Migration] = &[
             queries::NOTEBOOK_GIT_CREATE,
         )],
     },
+    crate::migrations::Migration {
+        version: 3,
+        name: "git remote columns",
+        steps: &[
+            crate::migrations::Step::Create(
+                "notebook_git_v2",
+                queries::NOTEBOOK_GIT_V2_CREATE,
+            ),
+            crate::migrations::Step::Script(queries::NOTEBOOK_GIT_V2_COPY),
+            crate::migrations::Step::Drop("notebook_git"),
+            crate::migrations::Step::Create(
+                "notebook_git",
+                queries::NOTEBOOK_GIT_V3_CREATE,
+            ),
+        ],
+    },
 ];
 
 /// Agent provider connection as the server stores it: readable connection
@@ -67,6 +83,12 @@ pub struct NotebookGitState {
     pub last_commit_at: f64,
     pub last_commit_sha: String,
     pub updated_at: f64,
+    /// Remote Git LFS backend URL (phase 2; empty until configured).
+    pub remote_url: String,
+    /// Remote username for basic auth (phase 2).
+    pub remote_username: String,
+    /// Encrypted remote token (phase 2; same envelope pattern as agent key).
+    pub remote_token_encrypted: String,
 }
 
 impl NotebookGitState {
@@ -81,6 +103,9 @@ impl NotebookGitState {
             last_commit_at: 0.0,
             last_commit_sha: String::new(),
             updated_at: now_secs(),
+            remote_url: String::new(),
+            remote_username: String::new(),
+            remote_token_encrypted: String::new(),
         }
     }
 }
@@ -265,6 +290,13 @@ impl SystemDb {
             last_commit_at: row.get(5).and_then(DataValue::get_float).unwrap_or(0.0),
             last_commit_sha: row.get(6).and_then(DataValue::get_str).unwrap_or_default().to_string(),
             updated_at: row.get(7).and_then(DataValue::get_float).unwrap_or(0.0),
+            remote_url: row.get(8).and_then(DataValue::get_str).unwrap_or_default().to_string(),
+            remote_username: row.get(9).and_then(DataValue::get_str).unwrap_or_default().to_string(),
+            remote_token_encrypted: row
+                .get(10)
+                .and_then(DataValue::get_str)
+                .unwrap_or_default()
+                .to_string(),
         }))
     }
 
@@ -287,6 +319,13 @@ impl SystemDb {
                 last_commit_at: row.get(5).and_then(DataValue::get_float).unwrap_or(0.0),
                 last_commit_sha: row.get(6).and_then(DataValue::get_str).unwrap_or_default().to_string(),
                 updated_at: row.get(7).and_then(DataValue::get_float).unwrap_or(0.0),
+                remote_url: row.get(8).and_then(DataValue::get_str).unwrap_or_default().to_string(),
+                remote_username: row.get(9).and_then(DataValue::get_str).unwrap_or_default().to_string(),
+                remote_token_encrypted: row
+                    .get(10)
+                    .and_then(DataValue::get_str)
+                    .unwrap_or_default()
+                    .to_string(),
             })
             .collect())
     }
@@ -311,6 +350,12 @@ impl SystemDb {
                 ("last_commit_at", DataValue::from(state.last_commit_at)),
                 ("last_commit_sha", DataValue::from(state.last_commit_sha.as_str())),
                 ("updated_at", DataValue::from(updated_at)),
+                ("remote_url", DataValue::from(state.remote_url.as_str())),
+                ("remote_username", DataValue::from(state.remote_username.as_str())),
+                (
+                    "remote_token_encrypted",
+                    DataValue::from(state.remote_token_encrypted.as_str()),
+                ),
             ]),
             ScriptMutability::Mutable,
         )?;
@@ -475,17 +520,26 @@ mod tests {
         assert_eq!(stored.last_commit_at, 0.0);
         assert!(stored.last_commit_sha.is_empty());
         assert!(stored.updated_at > 0.0);
+        assert!(stored.remote_url.is_empty());
+        assert!(stored.remote_username.is_empty());
+        assert!(stored.remote_token_encrypted.is_empty());
 
-        // Update: change interval and record a commit.
+        // Update: change interval, record a commit, and set remote config.
         let mut next = stored.clone();
         next.interval_minutes = 15;
         next.last_commit_at = 1_700_000_000.0;
         next.last_commit_sha = "abc123".to_string();
+        next.remote_url = "https://lfs.example.com".to_string();
+        next.remote_username = "user".to_string();
+        next.remote_token_encrypted = "envelope".to_string();
         system.save_notebook_git(&next).unwrap();
         let stored = system.notebook_git("my-notebook").unwrap().expect("stored");
         assert_eq!(stored.interval_minutes, 15);
         assert_eq!(stored.last_commit_at, 1_700_000_000.0);
         assert_eq!(stored.last_commit_sha, "abc123");
+        assert_eq!(stored.remote_url, "https://lfs.example.com");
+        assert_eq!(stored.remote_username, "user");
+        assert_eq!(stored.remote_token_encrypted, "envelope");
 
         // Listing enabled notebooks returns it.
         let enabled = system.notebooks_git_enabled().unwrap();

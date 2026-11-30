@@ -17,6 +17,9 @@ pub struct GitUpdateRequest {
     pub git_user_name: Option<String>,
     pub git_user_email: Option<String>,
     pub interval_minutes: Option<i64>,
+    pub remote_url: Option<String>,
+    pub remote_username: Option<String>,
+    pub remote_token_encrypted: Option<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -28,6 +31,9 @@ pub struct GitStateResponse {
     pub last_commit_at: f64,
     pub last_commit_sha: String,
     pub pending_changes: bool,
+    pub remote_url: String,
+    pub remote_username: String,
+    pub remote_token_encrypted: String,
 }
 
 pub async fn get(
@@ -59,6 +65,9 @@ pub async fn get(
         last_commit_at: state.last_commit_at,
         last_commit_sha: state.last_commit_sha,
         pending_changes: pending,
+        remote_url: state.remote_url,
+        remote_username: state.remote_username,
+        remote_token_encrypted: state.remote_token_encrypted,
     }))
 }
 
@@ -95,6 +104,15 @@ pub async fn put(
             if let Some(interval) = body.interval_minutes {
                 current.interval_minutes = interval;
             }
+            if let Some(url) = body.remote_url {
+                current.remote_url = url;
+            }
+            if let Some(username) = body.remote_username {
+                current.remote_username = username;
+            }
+            if let Some(token) = body.remote_token_encrypted {
+                current.remote_token_encrypted = token;
+            }
             git.save_state(&id, &current)?;
             Ok(Some(current))
         },
@@ -112,6 +130,9 @@ pub async fn put(
         last_commit_at: state.last_commit_at,
         last_commit_sha: state.last_commit_sha,
         pending_changes: pending,
+        remote_url: state.remote_url,
+        remote_username: state.remote_username,
+        remote_token_encrypted: state.remote_token_encrypted,
     }))
 }
 

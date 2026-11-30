@@ -1,14 +1,17 @@
 //! Per-notebook git operations wrapper.
 //!
 //! Manages `.git/` folders inside notebooks: init, stage-all commits, and
-//! LFS cleaning of large files. Durable state (enabled, user name/email,
-//! interval, last commit) lives in [`crate::system_db::SystemDb`]; this store
-//! only touches the filesystem under `data/notebooks/<notebook>/.git/`.
+//! Git LFS cleaning/smudging of large files. Durable state (enabled, user
+//! name/email, interval, last commit) lives in [`crate::system_db::SystemDb`];
+//! this store only touches the filesystem under
+//! `data/notebooks/<notebook>/.git/`.
 
 use anyhow::{bail, Context, Result};
 use gix::{objs, ObjectId, Repository};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::system_db::{NotebookGitState, SystemDb};
@@ -50,15 +53,27 @@ fn pointer_content(oid: &str, size: u64) -> String {
     )
 }
 
+/// Parsed LFS pointer file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pointer {
+    pub oid: String,
+    pub size: u64,
+}
+
 /// Wraps durable git state with filesystem operations on a notebook's `.git/`.
 pub struct GitStore {
     data_dir: PathBuf,
     system: std::sync::Arc<SystemDb>,
+    http: Client,
 }
 
 impl GitStore {
     pub fn new(data_dir: PathBuf, system: std::sync::Arc<SystemDb>) -> Self {
-        Self { data_dir, system }
+        Self {
+            data_dir,
+            system,
+            http: Client::new(),
+        }
     }
 
     fn notebook_dir(&self, notebook_id: &str) -> Result<PathBuf> {
@@ -194,6 +209,11 @@ impl GitStore {
             ],
             Some(sig_ref),
         )?;
+
+        // After a successful commit, smudge LFS pointer files back to their
+        // real bytes so the working tree is usable again.
+        let _ = smudge_pointers(&notebook);
+
         Ok(Some(commit_id.detach().to_string()))
     }
 
@@ -210,6 +230,14 @@ impl GitStore {
             None => Ok(has_files(&notebook)?),
             Some(head) => Ok(head != tree_id),
         }
+    }
+
+    /// Restore LFS pointer files in the working tree to their real bytes from
+    /// the local LFS object cache. Download from a remote is a no-op until a
+    /// remote is configured (phase 2).
+    pub fn smudge(&self, notebook_id: &str) -> Result<()> {
+        let notebook = self.notebook_dir(notebook_id)?;
+        smudge_pointers(&notebook)
     }
 }
 
@@ -252,12 +280,22 @@ fn lfs_threshold_bytes() -> u64 {
         .unwrap_or(DEFAULT_LFS_THRESHOLD_BYTES)
 }
 
+/// LFS object storage root under `.git/lfs/objects`.
+fn lfs_root(notebook: &Path) -> PathBuf {
+    notebook.join(".git").join("lfs").join("objects")
+}
+
+/// Path of the cached LFS object for `oid`.
+fn lfs_object_path(lfs_root: &Path, oid: &str) -> PathBuf {
+    lfs_root.join(&oid[0..2]).join(&oid[2..4]).join(oid)
+}
+
 /// Stream-hash every file at or above the threshold, store it in
 /// `.git/lfs/objects/<oid[0..2]>/<oid[2..4]>/<oid>`, and rewrite the working
 /// tree file as an LFS pointer. Files already containing a valid pointer are
 /// left alone.
 fn clean_lfs_files(notebook: &Path, threshold: u64) -> Result<()> {
-    let lfs_root = notebook.join(".git").join("lfs").join("objects");
+    let lfs_root = lfs_root(notebook);
     for entry in walk_files(notebook)? {
         let rel = match entry.strip_prefix(notebook) {
             Ok(rel) => rel,
@@ -280,20 +318,90 @@ fn clean_lfs_files(notebook: &Path, threshold: u64) -> Result<()> {
                 continue;
             }
         }
-        let oid = stream_sha256(&entry)?;
-        let size = metadata.len();
-        let object_dir = lfs_root.join(&oid[0..2]).join(&oid[2..4]);
-        std::fs::create_dir_all(&object_dir)
-            .with_context(|| format!("creating lfs object dir {}", object_dir.display()))?;
-        let object_path = object_dir.join(&oid);
+        let Pointer { oid, size } = clean(&entry)?;
+        let object_path = lfs_object_path(&lfs_root, &oid);
         if !object_path.exists() {
+            if let Some(parent) = object_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating lfs object dir {}", parent.display()))?;
+            }
             std::fs::copy(&entry, &object_path)
                 .with_context(|| format!("storing lfs object {}", object_path.display()))?;
         }
         std::fs::write(&entry, pointer_content(&oid, size))
             .with_context(|| format!("rewriting {} as lfs pointer", entry.display()))?;
+        let _ = size;
     }
     Ok(())
+}
+
+/// Clean a single file into the LFS object store: stream-hash it, copy the
+/// bytes to `.git/lfs/objects/...`, and return its `Pointer`.
+pub fn clean(path: &Path) -> Result<Pointer> {
+    let metadata = std::fs::metadata(path)
+        .with_context(|| format!("reading metadata {}", path.display()))?;
+    let oid = stream_sha256(path)?;
+    let size = metadata.len();
+    Ok(Pointer { oid, size })
+}
+
+/// Restore every LFS pointer file under `notebook` to its real bytes from the
+/// local LFS object cache. Files that are not valid pointers are left alone.
+fn smudge_pointers(notebook: &Path) -> Result<()> {
+    let lfs_root = lfs_root(notebook);
+    for entry in walk_files(notebook)? {
+        let rel = match entry.strip_prefix(notebook) {
+            Ok(rel) => rel,
+            Err(_) => continue,
+        };
+        if rel.components().next().is_some_and(|c| c.as_os_str() == ".git") {
+            continue;
+        }
+        let Ok(content) = std::fs::read(&entry) else {
+            continue;
+        };
+        let Some(Pointer { oid, size }) = parse_pointer(&content) else {
+            continue;
+        };
+        let object_path = lfs_object_path(&lfs_root, &oid);
+        if !object_path.exists() {
+            // No local copy and no remote configured: leave the pointer in
+            // place (phase 2 will download from the remote).
+            continue;
+        }
+        // Verify the cached object's size matches the pointer.
+        let cached_size = std::fs::metadata(&object_path)?.len();
+        if cached_size != size {
+            tracing::warn!(
+                oid = %oid,
+                expected = size,
+                actual = cached_size,
+                "lfs object size mismatch, leaving pointer in place"
+            );
+            continue;
+        }
+        std::fs::copy(&object_path, &entry)
+            .with_context(|| format!("smudging {} from lfs cache", entry.display()))?;
+    }
+    Ok(())
+}
+
+/// Parse an LFS pointer file, returning `Pointer` when valid.
+fn parse_pointer(content: &[u8]) -> Option<Pointer> {
+    let text = String::from_utf8_lossy(content);
+    let mut oid: Option<String> = None;
+    let mut size: Option<u64> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("oid sha256:") {
+            oid = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("size ") {
+            size = rest.trim().parse::<u64>().ok();
+        }
+    }
+    match (oid, size) {
+        (Some(oid), Some(size)) => Some(Pointer { oid, size }),
+        _ => None,
+    }
 }
 
 /// Walk every regular file under `root`, yielding absolute paths.
@@ -306,10 +414,7 @@ fn walk_files(root: &Path) -> Result<Vec<std::path::PathBuf>> {
             let path = entry.path();
             if path.is_dir() {
                 // Skip .git/ directories entirely.
-                if path
-                    .file_name()
-                    .is_some_and(|name| name == ".git")
-                {
+                if path.file_name().is_some_and(|name| name == ".git") {
                     continue;
                 }
                 walk(&path, out)?;
@@ -325,7 +430,6 @@ fn walk_files(root: &Path) -> Result<Vec<std::path::PathBuf>> {
 
 /// SHA-256 of a file, streamed so large files are never fully buffered.
 fn stream_sha256(path: &Path) -> Result<String> {
-    use std::io::Read;
     let mut file = std::fs::File::open(path)
         .with_context(|| format!("reading {}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -341,22 +445,122 @@ fn stream_sha256(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Parse an LFS pointer file, returning `(oid, size)` when valid.
-fn parse_pointer(content: &[u8]) -> Option<(String, u64)> {
-    let text = String::from_utf8_lossy(content);
-    let mut oid: Option<String> = None;
-    let mut size: Option<u64> = None;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("oid sha256:") {
-            oid = Some(rest.trim().to_string());
-        } else if let Some(rest) = line.strip_prefix("size ") {
-            size = rest.trim().parse::<u64>().ok();
+/// Git LFS Batch API request body.
+#[derive(Serialize)]
+struct BatchRequest<'a> {
+    operation: &'a str,
+    transfers: &'a [&'a str],
+    objects: Vec<BatchObject<'a>>,
+}
+
+/// One object in a Batch API request.
+#[derive(Serialize)]
+struct BatchObject<'a> {
+    oid: &'a str,
+    size: u64,
+}
+
+/// Git LFS Batch API response body.
+#[derive(Deserialize)]
+struct BatchResponse {
+    objects: Vec<BatchObjectResponse>,
+}
+
+/// One object in a Batch API response.
+#[derive(Deserialize)]
+struct BatchObjectResponse {
+    oid: String,
+    size: u64,
+    /// The upload action (href + header) when `operation` is `upload`.
+    actions: Option<BatchActions>,
+}
+
+/// Actions returned by the Batch API.
+#[derive(Deserialize)]
+struct BatchActions {
+    upload: BatchAction,
+}
+
+/// A single upload/download action with href and headers.
+#[derive(Deserialize)]
+struct BatchAction {
+    href: String,
+    #[serde(default)]
+    header: Option<std::collections::HashMap<String, String>>,
+}
+
+/// Call the Git LFS Batch API for `operation` ("upload" or "download") over a
+/// list of pointers. Returns the response objects (with actions when
+/// uploading).
+async fn batch(
+    http: &Client,
+    remote_url: &str,
+    token: Option<&str>,
+    operation: &str,
+    ptrs: &[Pointer],
+) -> Result<BatchResponse> {
+    let url = format!("{}/objects/batch", remote_url.trim_end_matches('/'));
+    let body = BatchRequest {
+        operation,
+        transfers: &["basic"],
+        objects: ptrs
+            .iter()
+            .map(|p| BatchObject { oid: &p.oid, size: p.size })
+            .collect(),
+    };
+    let mut req = http.post(url).json(&body);
+    if let Some(token) = token.filter(|t| !t.is_empty()) {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("lfs batch {} returned {}", operation, status);
+    }
+    Ok(resp.json().await?)
+}
+
+/// Upload LFS objects to a remote via the Batch API.
+///
+/// For each pointer, the Batch API returns an upload action (href + headers).
+/// The object bytes are streamed to that URL and the SHA-256 of the response
+/// is implicitly verified by Git LFS on the server side; we additionally
+/// confirm the upload was accepted (2xx).
+pub async fn upload(
+    http: &Client,
+    remote_url: &str,
+    token: Option<&str>,
+    ptrs: &[Pointer],
+    object_data: &std::collections::HashMap<String, Vec<u8>>,
+) -> Result<()> {
+    if ptrs.is_empty() {
+        return Ok(());
+    }
+    let resp = batch(http, remote_url, token, "upload", ptrs).await?;
+    for obj in &resp.objects {
+        let Some(actions) = &obj.actions else {
+            continue;
+        };
+        let Some(data) = object_data.get(&obj.oid) else {
+            tracing::warn!(oid = %obj.oid, "no local data for lfs upload");
+            continue;
+        };
+        let mut req = http
+            .put(&actions.upload.href)
+            .body(data.clone());
+        for (k, v) in actions.upload.header.iter().flatten() {
+            req = req.header(k, v);
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            bail!(
+                "lfs upload of {} returned {}",
+                obj.oid,
+                resp.status()
+            );
         }
     }
-    match (oid, size) {
-        (Some(oid), Some(size)) => Some((oid, size)),
-        _ => None,
-    }
+    Ok(())
 }
 
 /// A byte buffer that `gix` will treat as a tree object (not a blob).
@@ -487,6 +691,7 @@ fn head_tree_id(repo: &Repository) -> Result<Option<ObjectId>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use tempfile::tempdir;
 
     fn make_store(dir: &tempfile::TempDir) -> GitStore {
@@ -497,9 +702,9 @@ mod tests {
     #[test]
     fn pointer_parsing_round_trips() {
         let content = pointer_content("deadbeef", 1234);
-        let (oid, size) = parse_pointer(content.as_bytes()).expect("parse pointer");
-        assert_eq!(oid, "deadbeef");
-        assert_eq!(size, 1234);
+        let ptr = parse_pointer(content.as_bytes()).expect("parse pointer");
+        assert_eq!(ptr.oid, "deadbeef");
+        assert_eq!(ptr.size, 1234);
         assert!(parse_pointer(b"not a pointer").is_none());
         assert!(parse_pointer(b"oid sha256:abc\n").is_none());
     }
@@ -599,5 +804,61 @@ mod tests {
 
         store.commit("nb", "Test", "test@example.com", "add").unwrap();
         assert!(!store.pending_changes("nb").unwrap());
+    }
+
+    #[test]
+    fn clean_and_smudge_round_trip_large_file() {
+        let dir = tempdir().unwrap();
+        let store = make_store(&dir);
+        let notebook = store.notebook_dir("nb").unwrap();
+        std::fs::create_dir_all(&notebook).unwrap();
+        store.init("nb").unwrap();
+
+        // Create a file larger than the default threshold (25 MiB) would be
+        // slow in a test, so call clean_lfs_files directly with threshold 1.
+        let content = b"large-file-content-bytes";
+        let path = notebook.join("big.bin");
+        std::fs::write(&path, content).unwrap();
+
+        clean_lfs_files(&notebook, 1).unwrap();
+
+        // Verify object was stored.
+        let ptr = parse_pointer(&std::fs::read(&path).unwrap()).unwrap();
+        let obj_path = lfs_object_path(&lfs_root(&notebook), &ptr.oid);
+        assert!(obj_path.exists());
+        assert_eq!(ptr.size, content.len() as u64);
+
+        // Smudge restores the original bytes.
+        smudge_pointers(&notebook).unwrap();
+        let restored = std::fs::read(&path).unwrap();
+        assert_eq!(restored, content);
+    }
+
+    #[test]
+    fn smudge_leaves_missing_object_as_pointer() {
+        let dir = tempdir().unwrap();
+        let store = make_store(&dir);
+        let notebook = store.notebook_dir("nb").unwrap();
+        std::fs::create_dir_all(&notebook).unwrap();
+        store.init("nb").unwrap();
+
+        // A pointer whose object is not cached stays a pointer.
+        std::fs::write(notebook.join("missing.bin"), pointer_content("zzzz", 1)).unwrap();
+        smudge_pointers(&notebook).unwrap();
+        assert!(parse_pointer(&std::fs::read(notebook.join("missing.bin")).unwrap()).is_some());
+    }
+
+    #[test]
+    fn batch_request_serializes() {
+        let req = BatchRequest {
+            operation: "upload",
+            transfers: &["basic"],
+            objects: vec![BatchObject { oid: "abc", size: 42 }],
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains("\"operation\":\"upload\""));
+        assert!(json.contains("\"transfers\":[\"basic\"]"));
+        assert!(json.contains("\"oid\":\"abc\""));
+        assert!(json.contains("\"size\":42"));
     }
 }
