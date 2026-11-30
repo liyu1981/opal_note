@@ -1,0 +1,188 @@
+//! Per-notebook git settings API.
+//!
+//! GET    /api/notebooks/{id}/git   → current git state
+//! PUT    /api/notebooks/{id}/git   → update git state
+
+use axum::extract::{Path, State};
+use axum::Json;
+
+use crate::error::{ApiResult, AppError};
+use crate::routes::db_call;
+use crate::state::AppState;
+use crate::system_db::NotebookGitState;
+
+#[derive(Debug, serde::Deserialize)]
+pub struct GitUpdateRequest {
+    pub enabled: Option<bool>,
+    pub git_user_name: Option<String>,
+    pub git_user_email: Option<String>,
+    pub interval_minutes: Option<i64>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct GitStateResponse {
+    pub enabled: bool,
+    pub git_user_name: String,
+    pub git_user_email: String,
+    pub interval_minutes: i64,
+    pub last_commit_at: f64,
+    pub last_commit_sha: String,
+    pub pending_changes: bool,
+}
+
+pub async fn get(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<GitStateResponse>> {
+    let store = state.store.clone();
+    let git = state.git.clone();
+    let git_after = git.clone();
+    let id_for_pending = id.clone();
+    let outcome = db_call(
+        move || -> anyhow::Result<Option<NotebookGitState>> {
+            if !store.notebook_exists(&id)? {
+                return Ok(None);
+            }
+            Ok(git.state(&id)?)
+        },
+        AppError::Internal,
+    )
+    .await?;
+
+    let state = outcome.ok_or_else(|| AppError::not_found("notebook not found"))?;
+    let pending = git_after.pending_changes(&id_for_pending).unwrap_or(false);
+    Ok(Json(GitStateResponse {
+        enabled: state.enabled,
+        git_user_name: state.git_user_name,
+        git_user_email: state.git_user_email,
+        interval_minutes: state.interval_minutes,
+        last_commit_at: state.last_commit_at,
+        last_commit_sha: state.last_commit_sha,
+        pending_changes: pending,
+    }))
+}
+
+pub async fn put(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<GitUpdateRequest>,
+) -> ApiResult<Json<GitStateResponse>> {
+    let store = state.store.clone();
+    let git = state.git.clone();
+    let git_after = git.clone();
+    let id_for_pending = id.clone();
+    let outcome = db_call(
+        move || -> anyhow::Result<Option<NotebookGitState>> {
+            if !store.notebook_exists(&id)? {
+                return Ok(None);
+            }
+            let mut current = git.state(&id)?.unwrap_or_else(|| {
+                NotebookGitState::enabled_defaults(&id)
+            });
+            if let Some(enabled) = body.enabled {
+                current.enabled = enabled;
+                // Creating the repo is lazy; it happens on first commit.
+                if enabled {
+                    git.init(&id)?;
+                }
+            }
+            if let Some(name) = body.git_user_name {
+                current.git_user_name = name;
+            }
+            if let Some(email) = body.git_user_email {
+                current.git_user_email = email;
+            }
+            if let Some(interval) = body.interval_minutes {
+                current.interval_minutes = interval;
+            }
+            git.save_state(&id, &current)?;
+            Ok(Some(current))
+        },
+        AppError::Internal,
+    )
+    .await?;
+
+    let state = outcome.ok_or_else(|| AppError::not_found("notebook not found"))?;
+    let pending = git_after.pending_changes(&id_for_pending).unwrap_or(false);
+    Ok(Json(GitStateResponse {
+        enabled: state.enabled,
+        git_user_name: state.git_user_name,
+        git_user_email: state.git_user_email,
+        interval_minutes: state.interval_minutes,
+        last_commit_at: state.last_commit_at,
+        last_commit_sha: state.last_commit_sha,
+        pending_changes: pending,
+    }))
+}
+
+/// Manual "Commit now" endpoint.
+#[derive(Debug, serde::Deserialize)]
+pub struct CommitRequest {
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+pub async fn commit(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<CommitRequest>,
+) -> ApiResult<Json<CommitResponse>> {
+    let store = state.store.clone();
+    let git = state.git.clone();
+    let id_check = id.clone();
+    // Verify the notebook exists before attempting a commit.
+    let notebook_exists = db_call(
+        move || store.notebook_exists(&id_check),
+        AppError::Internal,
+    )
+    .await?;
+    if !notebook_exists {
+        return Err(AppError::not_found("notebook not found"));
+    }
+    let outcome = db_call(
+        move || -> anyhow::Result<Option<String>> {
+            let state = git.state(&id)?.ok_or_else(|| {
+                anyhow::anyhow!("git is not enabled for notebook `{id}`")
+            })?;
+            if !state.enabled {
+                return Ok(None);
+            }
+            if state.git_user_name.trim().is_empty() || state.git_user_email.trim().is_empty() {
+                return Err(anyhow::anyhow!(
+                    "git user name and email are required for commit"
+                ));
+            }
+            let message = body
+                .message
+                .as_deref()
+                .unwrap_or("OpalNote manual checkpoint")
+                .to_string();
+            let sha = git.commit(&id, &state.git_user_name, &state.git_user_email, &message)?;
+            if let Some(sha) = &sha {
+                let mut next = state.clone();
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                next.last_commit_at = now;
+                next.last_commit_sha = sha.clone();
+                next.updated_at = now;
+                git.save_state(&id, &next)?;
+            }
+            Ok(sha)
+        },
+        AppError::Internal,
+    )
+    .await?;
+
+    match outcome {
+        Some(sha) => Ok(Json(CommitResponse { committed: true, sha: Some(sha) })),
+        None => Ok(Json(CommitResponse { committed: false, sha: None })),
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct CommitResponse {
+    pub committed: bool,
+    pub sha: Option<String>,
+}

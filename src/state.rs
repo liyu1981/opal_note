@@ -6,6 +6,7 @@ use crate::plugins::PluginRegistry;
 use crate::session::SessionStore;
 use crate::settings::SettingsStore;
 use crate::store::Store;
+use crate::store::git::GitStore;
 use crate::system_db::SystemDb;
 
 /// Shared, cheap-to-clone application state. The store itself is `Sync` and
@@ -16,6 +17,8 @@ pub struct AppState {
     pub settings: Arc<SettingsStore>,
     /// Durable server state (settings row, agent provider config).
     pub system: Arc<SystemDb>,
+    /// Per-notebook git state and operations.
+    pub git: Arc<GitStore>,
     pub plugins: Arc<PluginRegistry>,
     pub backgrounds: Arc<BackgroundRegistry>,
     pub sessions: Arc<SessionStore>,
@@ -34,6 +37,7 @@ pub struct AppStateInit {
     pub store: Arc<Store>,
     pub settings: Arc<SettingsStore>,
     pub system: Arc<SystemDb>,
+    pub git: Arc<GitStore>,
     pub plugins: Arc<PluginRegistry>,
     pub backgrounds: Arc<BackgroundRegistry>,
     pub sessions: Arc<SessionStore>,
@@ -51,6 +55,7 @@ impl AppState {
             store: init.store,
             settings: init.settings,
             system: init.system,
+            git: init.git,
             plugins: init.plugins,
             backgrounds: init.backgrounds,
             sessions: init.sessions,

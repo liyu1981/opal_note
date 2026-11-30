@@ -385,6 +385,41 @@ pub const AGENT_CONFIG_DELETE: &str = r#"
 :rm agent_config {id}
 "#;
 
+// ---- per-notebook git state (see doc/git-lfs-integration.md §1) ------------
+
+pub const NOTEBOOK_GIT_CREATE: &str = r#":create notebook_git {
+    notebook: String => enabled: Bool,
+                        git_user_name: String,
+                        git_user_email: String,
+                        interval_minutes: Int,
+                        last_commit_at: Float,
+                        last_commit_sha: String,
+                        updated_at: Float
+}"#;
+
+pub const NOTEBOOK_GIT_GET: &str = r#"
+?[notebook, enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at] :=
+    *notebook_git{notebook, enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at},
+    notebook = $notebook
+"#;
+
+pub const NOTEBOOK_GIT_LIST_ENABLED: &str = r#"
+?[notebook, enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at] :=
+    *notebook_git{notebook, enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at},
+    enabled = $enabled
+"#;
+
+pub const NOTEBOOK_GIT_PUT: &str = r#"
+?[notebook, enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at] <-
+    [[$notebook, $enabled, $git_user_name, $git_user_email, $interval_minutes, $last_commit_at, $last_commit_sha, $updated_at]]
+:put notebook_git {notebook => enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at}
+"#;
+
+pub const NOTEBOOK_GIT_DELETE: &str = r#"
+?[notebook] := *notebook_git{notebook}, notebook = $notebook
+:rm notebook_git {notebook}
+"#;
+
 // ---- migration bookkeeping (`opalnote.db`, see `src/migrations.rs`) --------
 
 pub const SCHEMA_MIGRATIONS_CREATE: &str = r#":create schema_migrations {

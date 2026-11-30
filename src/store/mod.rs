@@ -5,6 +5,7 @@
 //! Writes go to disk first, then the index is refreshed.
 
 pub mod files;
+pub mod git;
 pub mod lutez;
 pub mod markdown;
 pub mod model;

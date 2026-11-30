@@ -24,14 +24,24 @@ pub const MAX_SETTINGS_BYTES: usize = 256 * 1024;
 pub const MAX_ENVELOPE_BYTES: usize = 16 * 1024;
 /// Schema history of `opalnote.db`. Add a new version for every change; never
 /// edit a shipped one (see `crate::migrations`).
-const MIGRATIONS: &[crate::migrations::Migration] = &[crate::migrations::Migration {
-    version: 1,
-    name: "settings and agent config",
-    steps: &[
-        crate::migrations::Step::Create("app_settings", queries::APP_SETTINGS_CREATE),
-        crate::migrations::Step::Create("agent_config", queries::AGENT_CONFIG_CREATE),
-    ],
-}];
+const MIGRATIONS: &[crate::migrations::Migration] = &[
+    crate::migrations::Migration {
+        version: 1,
+        name: "settings and agent config",
+        steps: &[
+            crate::migrations::Step::Create("app_settings", queries::APP_SETTINGS_CREATE),
+            crate::migrations::Step::Create("agent_config", queries::AGENT_CONFIG_CREATE),
+        ],
+    },
+    crate::migrations::Migration {
+        version: 2,
+        name: "per-notebook git state",
+        steps: &[crate::migrations::Step::Create(
+            "notebook_git",
+            queries::NOTEBOOK_GIT_CREATE,
+        )],
+    },
+];
 
 /// Agent provider connection as the server stores it: readable connection
 /// details plus the browser-made envelope for the upstream credential.
@@ -43,6 +53,36 @@ pub struct StoredAgentConfig {
     /// endpoint needs no credential at all (a local server).
     pub key_envelope: String,
     pub updated_at: i64,
+}
+
+/// Per-notebook git state, mirrored from the `notebook_git` relation in
+/// `opalnote.db` (durable server state — not inside `notebooks/<name>/.git/`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NotebookGitState {
+    pub notebook: String,
+    pub enabled: bool,
+    pub git_user_name: String,
+    pub git_user_email: String,
+    pub interval_minutes: i64,
+    pub last_commit_at: f64,
+    pub last_commit_sha: String,
+    pub updated_at: f64,
+}
+
+impl NotebookGitState {
+    /// Defaults for a newly enabled notebook.
+    pub fn enabled_defaults(notebook: impl Into<String>) -> Self {
+        Self {
+            notebook: notebook.into(),
+            enabled: true,
+            git_user_name: String::new(),
+            git_user_email: String::new(),
+            interval_minutes: 5,
+            last_commit_at: 0.0,
+            last_commit_sha: String::new(),
+            updated_at: now_secs(),
+        }
+    }
 }
 
 /// Durable server database. Cheap to clone references to (`Arc<SystemDb>`).
@@ -205,6 +245,87 @@ impl SystemDb {
         )?;
         Ok(())
     }
+
+    /// Per-notebook git state, when any has been saved for this notebook.
+    pub fn notebook_git(&self, notebook: &str) -> Result<Option<NotebookGitState>> {
+        let rows = self.run(
+            queries::NOTEBOOK_GIT_GET,
+            params([("notebook", DataValue::from(notebook))]),
+            ScriptMutability::Immutable,
+        )?;
+        let Some(row) = rows.rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(NotebookGitState {
+            notebook: row.get(0).and_then(DataValue::get_str).unwrap_or_default().to_string(),
+            enabled: row.get(1).and_then(DataValue::get_bool).unwrap_or(false),
+            git_user_name: row.get(2).and_then(DataValue::get_str).unwrap_or_default().to_string(),
+            git_user_email: row.get(3).and_then(DataValue::get_str).unwrap_or_default().to_string(),
+            interval_minutes: row.get(4).and_then(DataValue::get_int).unwrap_or(5),
+            last_commit_at: row.get(5).and_then(DataValue::get_float).unwrap_or(0.0),
+            last_commit_sha: row.get(6).and_then(DataValue::get_str).unwrap_or_default().to_string(),
+            updated_at: row.get(7).and_then(DataValue::get_float).unwrap_or(0.0),
+        }))
+    }
+
+    /// All notebooks with git enabled, for the commit loop to sweep.
+    pub fn notebooks_git_enabled(&self) -> Result<Vec<NotebookGitState>> {
+        let rows = self.run(
+            queries::NOTEBOOK_GIT_LIST_ENABLED,
+            params([("enabled", DataValue::from(true))]),
+            ScriptMutability::Immutable,
+        )?;
+        Ok(rows
+            .rows
+            .iter()
+            .map(|row| NotebookGitState {
+                notebook: row.get(0).and_then(DataValue::get_str).unwrap_or_default().to_string(),
+                enabled: row.get(1).and_then(DataValue::get_bool).unwrap_or(false),
+                git_user_name: row.get(2).and_then(DataValue::get_str).unwrap_or_default().to_string(),
+                git_user_email: row.get(3).and_then(DataValue::get_str).unwrap_or_default().to_string(),
+                interval_minutes: row.get(4).and_then(DataValue::get_int).unwrap_or(5),
+                last_commit_at: row.get(5).and_then(DataValue::get_float).unwrap_or(0.0),
+                last_commit_sha: row.get(6).and_then(DataValue::get_str).unwrap_or_default().to_string(),
+                updated_at: row.get(7).and_then(DataValue::get_float).unwrap_or(0.0),
+            })
+            .collect())
+    }
+
+    /// Insert or replace per-notebook git state.
+    pub fn save_notebook_git(&self, state: &NotebookGitState) -> Result<()> {
+        if state.interval_minutes < 1 {
+            bail!("interval_minutes must be at least 1");
+        }
+        let updated_at = now_secs();
+        self.run(
+            queries::NOTEBOOK_GIT_PUT,
+            params([
+                ("notebook", DataValue::from(state.notebook.as_str())),
+                ("enabled", DataValue::from(state.enabled)),
+                ("git_user_name", DataValue::from(state.git_user_name.as_str())),
+                ("git_user_email", DataValue::from(state.git_user_email.as_str())),
+                (
+                    "interval_minutes",
+                    DataValue::from(state.interval_minutes),
+                ),
+                ("last_commit_at", DataValue::from(state.last_commit_at)),
+                ("last_commit_sha", DataValue::from(state.last_commit_sha.as_str())),
+                ("updated_at", DataValue::from(updated_at)),
+            ]),
+            ScriptMutability::Mutable,
+        )?;
+        Ok(())
+    }
+
+    /// Remove per-notebook git state (leaves the `.git` folder in place).
+    pub fn delete_notebook_git(&self, notebook: &str) -> Result<()> {
+        self.run(
+            queries::NOTEBOOK_GIT_DELETE,
+            params([("notebook", DataValue::from(notebook))]),
+            ScriptMutability::Mutable,
+        )?;
+        Ok(())
+    }
 }
 
 /// Import a legacy `<data-dir>/settings.json` into the database exactly once.
@@ -337,6 +458,77 @@ mod tests {
         config.base_url = "http://localhost:11434/v1".to_string();
         config.key_envelope = "x".repeat(MAX_ENVELOPE_BYTES + 1);
         assert!(system.save_agent_config(&config).is_err());
+    }
+
+    #[test]
+    fn notebook_git_state_round_trips_and_defaults() {
+        let dir = tempdir().unwrap();
+        let system = SystemDb::open(dir.path()).unwrap();
+        assert!(system.notebook_git("my-notebook").unwrap().is_none());
+
+        let state = NotebookGitState::enabled_defaults("my-notebook");
+        system.save_notebook_git(&state).unwrap();
+
+        let stored = system.notebook_git("my-notebook").unwrap().expect("stored");
+        assert!(stored.enabled);
+        assert_eq!(stored.interval_minutes, 5);
+        assert_eq!(stored.last_commit_at, 0.0);
+        assert!(stored.last_commit_sha.is_empty());
+        assert!(stored.updated_at > 0.0);
+
+        // Update: change interval and record a commit.
+        let mut next = stored.clone();
+        next.interval_minutes = 15;
+        next.last_commit_at = 1_700_000_000.0;
+        next.last_commit_sha = "abc123".to_string();
+        system.save_notebook_git(&next).unwrap();
+        let stored = system.notebook_git("my-notebook").unwrap().expect("stored");
+        assert_eq!(stored.interval_minutes, 15);
+        assert_eq!(stored.last_commit_at, 1_700_000_000.0);
+        assert_eq!(stored.last_commit_sha, "abc123");
+
+        // Listing enabled notebooks returns it.
+        let enabled = system.notebooks_git_enabled().unwrap();
+        assert_eq!(enabled.len(), 1);
+        assert_eq!(enabled[0].notebook, "my-notebook");
+
+        // Disable: row persists with enabled = false.
+        let mut off = stored.clone();
+        off.enabled = false;
+        system.save_notebook_git(&off).unwrap();
+        assert!(!system.notebook_git("my-notebook").unwrap().unwrap().enabled);
+        assert!(system.notebooks_git_enabled().unwrap().is_empty());
+
+        // Deleting removes the row entirely.
+        system.delete_notebook_git("my-notebook").unwrap();
+        assert!(system.notebook_git("my-notebook").unwrap().is_none());
+    }
+
+    #[test]
+    fn notebook_git_rejects_zero_interval() {
+        let dir = tempdir().unwrap();
+        let system = SystemDb::open(dir.path()).unwrap();
+        let mut state = NotebookGitState::enabled_defaults("my-notebook");
+        state.interval_minutes = 0;
+        assert!(system.save_notebook_git(&state).is_err());
+    }
+
+    /// The durable database is a separate file from the note index, so a
+    /// rebuilt or deleted index cannot take the git state with it.
+    #[test]
+    fn notebook_git_survives_deleting_the_index_directory() {
+        let dir = tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path(), 5.0).unwrap();
+        let system = SystemDb::open(dir.path()).unwrap();
+        system
+            .save_notebook_git(&NotebookGitState::enabled_defaults("my-notebook"))
+            .unwrap();
+
+        fs::remove_dir_all(dir.path().join("index")).unwrap();
+        store.reindex().unwrap();
+
+        let reopened = SystemDb::open(dir.path()).unwrap();
+        assert!(reopened.notebook_git("my-notebook").unwrap().unwrap().enabled);
     }
 
     /// The durable database is a separate file from the note index, so a

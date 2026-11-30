@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod assets;
 pub mod backgrounds;
+pub mod git;
 pub mod health;
 pub mod notebooks;
 pub mod notes;
@@ -113,6 +114,8 @@ pub fn router(state: AppState, dev_cors: bool) -> Router {
         .route("/notebooks/{id}/search", get(notes::search))
         .route("/notebooks/{id}/journals", get(notes::journals))
         .route("/notebooks/{id}/tags", get(notebooks::tags))
+        .route("/notebooks/{id}/git", get(git::get).put(git::put))
+        .route("/notebooks/{id}/git/commit", post(git::commit))
         .route("/trash", get(trash::list))
         .route("/trash/{id}", get(trash::get).delete(trash::delete))
         .route("/trash/{id}/content", get(trash::content))

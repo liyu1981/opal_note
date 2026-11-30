@@ -32,6 +32,7 @@ use crate::session::SessionStore;
 use crate::settings::SettingsStore;
 use crate::state::{AppState, AppStateInit};
 use crate::store::Store;
+use crate::store::git::GitStore;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -79,6 +80,7 @@ async fn main() -> anyhow::Result<()> {
     let store = Arc::new(Store::open(&args.data_dir, args.query_timeout_secs)?);
     store.ping()?;
     let system = Arc::new(crate::system_db::SystemDb::open(&args.data_dir)?);
+    let git = Arc::new(GitStore::new(args.data_dir.clone(), system.clone()));
     match crate::system_db::import_legacy_settings(&args.data_dir, &system) {
         Ok(true) => tracing::info!("imported settings.json into opalnote.db"),
         Ok(false) => {}
@@ -112,6 +114,7 @@ async fn main() -> anyhow::Result<()> {
         backgrounds,
         sessions,
         system,
+        git,
         token,
         secure_cookies: !args.no_tls,
         query_timeout_secs: args.query_timeout_secs,
@@ -119,6 +122,7 @@ async fn main() -> anyhow::Result<()> {
         csp_hosts: args.csp_hosts.clone(),
     });
     spawn_trash_purger(state.clone());
+    spawn_commit_loop(state.clone());
     let app = routes::router(state, args.dev_cors);
 
     let address: SocketAddr = args
@@ -190,6 +194,81 @@ fn spawn_trash_purger(state: AppState) {
             }
         }
     });
+}
+
+/// Periodically commit changes in notebooks that have git enabled.
+///
+/// The pass runs every minute. Per-notebook, a commit is only made when the
+/// configured interval has elapsed since the last commit and there are
+/// changes to commit. Failures are logged but never crash the loop.
+fn spawn_commit_loop(state: AppState) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            ticker.tick().await;
+            let git = state.git.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                let Ok(enabled) = git.enabled_notebooks() else {
+                    return;
+                };
+                for state in enabled {
+                    // Honor the per-notebook interval.
+                    let since = now_secs() - state.last_commit_at;
+                    if since < state.interval_minutes as f64 * 60.0 {
+                        continue;
+                    }
+                    // A commit requires a configured user name and email.
+                    if state.git_user_name.trim().is_empty()
+                        || state.git_user_email.trim().is_empty()
+                    {
+                        continue;
+                    }
+                    let notebook = state.notebook.clone();
+                    if let Err(err) = git.init(&notebook) {
+                        tracing::warn!(notebook, error = %err, "git init failed");
+                        continue;
+                    }
+                    let message = format!(
+                        "OpalNote auto-checkpoint {}",
+                        chrono::Utc::now().to_rfc3339()
+                    );
+                    match git.commit(
+                        &notebook,
+                        &state.git_user_name,
+                        &state.git_user_email,
+                        &message,
+                    ) {
+                        Ok(Some(sha)) => {
+                            let mut next = state.clone();
+                            next.last_commit_at = now_secs();
+                            next.last_commit_sha = sha.clone();
+                            next.updated_at = now_secs();
+                            if let Err(err) = git.save_state(&notebook, &next) {
+                                tracing::warn!(notebook, error = %err, "failed to record git state");
+                            }
+                            tracing::info!(notebook, sha = %sha, "git auto-commit");
+                        }
+                        Ok(None) => {} // no changes
+                        Err(err) => {
+                            tracing::warn!(notebook, error = %err, "git commit failed");
+                        }
+                    }
+                }
+            })
+            .await;
+            if let Err(err) = outcome {
+                tracing::warn!(error = %err, "git commit loop task failed");
+            }
+        }
+    });
+}
+
+fn now_secs() -> f64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or_default()
 }
 
 fn init_tracing() {
