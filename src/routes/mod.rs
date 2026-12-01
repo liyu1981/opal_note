@@ -116,6 +116,8 @@ pub fn router(state: AppState, dev_cors: bool) -> Router {
         .route("/notebooks/{id}/tags", get(notebooks::tags))
         .route("/notebooks/{id}/git", get(git::get).put(git::put))
         .route("/notebooks/{id}/git/commit", post(git::commit))
+        .route("/notebooks/{id}/git/remote", get(git::remote_get).put(git::remote_put))
+        .route("/notebooks/{id}/git/sync", post(git::sync))
         .route("/trash", get(trash::list))
         .route("/trash/{id}", get(trash::get).delete(trash::delete))
         .route("/trash/{id}/content", get(trash::content))

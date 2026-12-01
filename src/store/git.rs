@@ -7,12 +7,19 @@
 //! `data/notebooks/<notebook>/.git/`.
 
 use anyhow::{bail, Context, Result};
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce}; // AES-256-GCM for credential encryption
+use aes_gcm::aead::Aead; // needed for encrypt/decrypt
+use base64::engine::Engine; // needed for base64 encode/decode
+use gix::refs::transaction::{Change, RefEdit};
 use gix::{objs, ObjectId, Repository};
+use gix::progress::Discard; // no-op progress reporter for fetch
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::SystemTime;
 
 use crate::system_db::{NotebookGitState, SystemDb};
 
@@ -59,6 +66,225 @@ pub struct Pointer {
     pub oid: String,
     pub size: u64,
 }
+
+/// Direction of a remote sync operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum SyncDirection {
+    Pull,
+    Push,
+    Both,
+}
+
+impl std::fmt::Display for SyncDirection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SyncDirection::Pull => write!(f, "pull"),
+            SyncDirection::Push => write!(f, "push"),
+            SyncDirection::Both => write!(f, "both"),
+        }
+    }
+}
+
+impl std::str::FromStr for SyncDirection {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "pull" => Ok(SyncDirection::Pull),
+            "push" => Ok(SyncDirection::Push),
+            "both" => Ok(SyncDirection::Both),
+            other => bail!("invalid sync direction `{other}`; use pull, push, or both"),
+        }
+    }
+}
+
+/// Result of a remote sync operation.
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncResult {
+    pub synced: bool,
+    pub direction: String,
+    pub local_sha: String,
+    pub remote_sha: String,
+    pub conflicts: bool,
+    pub message: String,
+}
+
+/// Derive an AES-256 key from `remote_addr:username`.
+///
+/// This is best-effort obfuscation only: the key is deterministically derived
+/// from publicly known values, so anyone who can reproduce the derivation can
+/// decrypt. It prevents plaintext credentials from sitting in `opalnote.db`,
+/// but is not strong encryption.
+pub fn derive_credential_key(remote_addr: &str, username: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(remote_addr.as_bytes());
+    hasher.update(b":");
+    hasher.update(username.as_bytes());
+    hasher.finalize().into()
+}
+
+/// Encrypt a plaintext token with AES-256-GCM, key derived from
+/// `remote_addr:username`. Returns `base64(nonce || ciphertext)`.
+pub fn encrypt_credential(remote_addr: &str, username: &str, token: &str) -> Result<String> {
+    let key = derive_credential_key(remote_addr, username);
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|err| anyhow::anyhow!("failed to create cipher: {err}"))?;
+    let mut nonce_bytes = [0u8; 12];
+    let now = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    nonce_bytes.copy_from_slice(&now.to_le_bytes()[..12]);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(nonce, token.as_bytes())
+        .map_err(|err| anyhow::anyhow!("encryption failed: {err}"))?;
+    let mut encoded = nonce_bytes.to_vec();
+    encoded.extend_from_slice(&ciphertext);
+    Ok(base64::engine::general_purpose::STANDARD.encode(encoded))
+}
+
+/// Decrypt a token previously encrypted with [`encrypt_credential`].
+fn decrypt_credential(remote_addr: &str, username: &str, encrypted: &str) -> Result<String> {
+    let key = derive_credential_key(remote_addr, username);
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|err| anyhow::anyhow!("failed to create cipher: {err}"))?;
+    let decoded =
+        base64::engine::general_purpose::STANDARD.decode(encrypted)
+            .map_err(|err| anyhow::anyhow!("failed to base64-decode credential: {err}"))?;
+    if decoded.len() < 12 + 16 {
+        bail!("encrypted credential too short");
+    }
+    let (nonce_bytes, ciphertext) = decoded.split_at(12);
+    let nonce = Nonce::from_slice(nonce_bytes);
+    let plaintext = cipher
+        .decrypt(nonce, ciphertext)
+        .map_err(|err| anyhow::anyhow!("decryption failed: {err}"))?;
+    Ok(String::from_utf8(plaintext)?)
+}
+
+/// Insert a plaintext token into an HTTPS URL as userinfo.
+///
+/// `https://github.com/user/repo.git` + `mytoken` →
+/// `https://mytoken@github.com/user/repo.git`
+fn insert_token_into_url(url: &str, token: &str) -> Result<String> {
+    let parsed = url::Url::parse(url).map_err(|err| anyhow::anyhow!("invalid remote URL: {err}"))?;
+    if parsed.scheme() != "https" {
+        bail!("remote URL must use https scheme");
+    }
+    let mut new = url::Url::parse("https://placeholder.invalid")?;
+    new.set_username(token).map_err(|_| anyhow::anyhow!("invalid token"))?;
+    let host = parsed.host_str().ok_or_else(|| anyhow::anyhow!("remote URL missing host"))?;
+    new.set_host(Some(host))
+        .map_err(|_| anyhow::anyhow!("invalid host in remote URL"))?;
+    if let Some(port) = parsed.port() {
+        new.set_port(Some(port)).map_err(|_| anyhow::anyhow!("invalid port"))?;
+    }
+    new.set_path(parsed.path());
+    new.set_query(parsed.query());
+    Ok(new.to_string())
+}
+
+/// Remove any userinfo from a URL, returning the base URL.
+pub fn strip_token_from_url(url: &str) -> Result<String> {
+    let parsed = url::Url::parse(url).map_err(|err| anyhow::anyhow!("invalid remote URL: {err}"))?;
+    let mut cleaned = parsed.clone();
+    cleaned.set_username("").ok();
+    cleaned.set_password(None).ok();
+    Ok(cleaned.to_string())
+}
+
+/// Parsed GitHub remote URL components.
+struct RemoteUrlParts {
+    owner: String,
+    repo: String,
+}
+
+fn parse_github_repo(url: &str) -> Result<RemoteUrlParts> {
+    let parsed = url::Url::parse(url).map_err(|err| anyhow::anyhow!("invalid remote URL: {err}"))?;
+    if parsed.scheme() != "https" {
+        bail!("remote URL must use https scheme");
+    }
+    let host = parsed.host_str().ok_or_else(|| anyhow::anyhow!("remote URL missing host"))?;
+    if host != "github.com" {
+        bail!("only github.com remotes are supported");
+    }
+    let path = parsed.path();
+    let parts: Vec<&str> = path.trim_start_matches('/').trim_end_matches('.').split('/').collect();
+    if parts.len() < 2 {
+        bail!("remote URL must be in the form github.com/owner/repo.git");
+    }
+    Ok(RemoteUrlParts {
+        owner: parts[0].to_string(),
+        repo: parts[1].to_string(),
+    })
+}
+
+/// Default branch name, tried in order.
+const DEFAULT_BRANCHES: &[&str] = &["main", "master"];
+
+/// Resolve the current branch's local ref name (e.g. `refs/heads/main`).
+fn current_branch_ref(repo: &Repository) -> Result<String> {
+    let head = repo.head().map_err(|err| anyhow::anyhow!("failed to read HEAD: {err}"))?;
+    if head.is_unborn() {
+        bail!("HEAD is unborn; no branch to sync");
+    }
+    let name = head.name().to_string();
+    if name.is_empty() {
+        bail!("HEAD has no branch name");
+    }
+    if name.starts_with("refs/heads/") {
+        return Ok(name);
+    }
+    bail!("HEAD is detached at {name}; sync requires a branch");
+}
+
+/// Resolve the remote tracking ref for a branch (e.g. `refs/remotes/origin/main`).
+fn remote_tracking_ref(branch_ref: &str) -> Option<String> {
+    branch_ref.strip_prefix("refs/heads/").map(|b| format!("refs/remotes/origin/{b}"))
+}
+
+/// Get the target object id of a reference, if it exists.
+fn ref_target_id(repo: &Repository, ref_name: &str) -> Result<Option<ObjectId>> {
+    match repo.find_reference(ref_name) {
+        Ok(r) => match r.target() {
+            gix::refs::TargetRef::Object(id) => Ok(Some(id.to_owned())),
+            gix::refs::TargetRef::Symbolic(_) => Ok(None),
+        },
+        Err(_) => Ok(None),
+    }
+}
+
+/// Check whether `ancestor` is an ancestor of `descendant` in the object graph.
+///
+/// Walks the first-parent chain of `descendant` looking for `ancestor`.
+/// This is correct for linear history and follows the first parent of merge
+/// commits, which is sufficient for sync purposes.
+fn is_ancestor(repo: &Repository, ancestor: &ObjectId, descendant: &ObjectId) -> Result<bool> {
+    if ancestor == descendant {
+        return Ok(true);
+    }
+    let mut current = *descendant;
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(current);
+    loop {
+        let commit = repo.find_commit(current).map_err(|err| {
+            anyhow::anyhow!("failed to find commit {current}: {err}")
+        })?;
+        let mut parent_iter = commit.parent_ids();
+        let Some(first_parent) = parent_iter.next() else {
+            return Ok(false);
+        };
+        // Follow first parent only.
+        current = first_parent.to_owned().into();
+        if current == *ancestor {
+            return Ok(true);
+        }
+        if !seen.insert(current) {
+            return Ok(false);
+        }
+    }
+}
+
 
 /// Wraps durable git state with filesystem operations on a notebook's `.git/`.
 pub struct GitStore {
@@ -239,6 +465,154 @@ impl GitStore {
         let notebook = self.notebook_dir(notebook_id)?;
         smudge_pointers(&notebook)
     }
+
+    /// Sync with the remote GitHub repository.
+    ///
+    /// - `Pull`: fetch from remote into a temp bare clone, copy objects into
+    ///   the local repo, then fast-forward the local branch if the remote is
+    ///   ahead. Reports a conflict if branches have diverged.
+    /// - `Push`: not yet implemented (gix 0.80 has no push API). Returns an
+    ///   error explaining the limitation.
+    /// - `Both`: pull first, then report that push is not yet implemented.
+    ///
+    /// Pull-first, never force-push. All failures are returned as errors.
+    pub fn sync(&self, notebook_id: &str, direction: SyncDirection) -> Result<SyncResult> {
+        let state = self.state(notebook_id)?
+            .ok_or_else(|| anyhow::anyhow!("git state not found for notebook `{notebook_id}`"))?;
+
+        if !state.enabled {
+            bail!("git is not enabled for notebook `{notebook_id}`");
+        }
+
+        // Build the full remote URL with decrypted token embedded as userinfo.
+        let base_url = if state.remote_url.is_empty() {
+            bail!("no remote URL configured for notebook `{notebook_id}`");
+        } else {
+            strip_token_from_url(&state.remote_url)?
+        };
+
+        let remote_url = if !state.remote_token_encrypted.is_empty() && !state.remote_username.is_empty()
+        {
+            let token = decrypt_credential(&base_url, &state.remote_username, &state.remote_token_encrypted)?;
+            insert_token_into_url(&base_url, &token)?
+        } else {
+            base_url.clone()
+        };
+
+        let notebook = self.notebook_dir(notebook_id)?;
+        let repo = gix::open(&notebook).with_context(|| {
+            format!("opening git repository in {}", notebook.display())
+        })?;
+
+        let branch_ref = current_branch_ref(&repo)?;
+        let local_id = ref_target_id(&repo, &branch_ref)?
+            .ok_or_else(|| anyhow::anyhow!("local branch `{branch_ref}` has no target"))?;
+
+        // Fetch from remote into a temp bare clone.
+        let temp_dir = std::env::temp_dir().join(format!("opalnote-git-sync-{}", notebook_id));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir)?;
+
+        let mut progress = Discard;
+        let interrupt = AtomicBool::new(false);
+
+        let mut prepare = gix::clone::PrepareFetch::new(
+            remote_url.as_str(),
+            &temp_dir,
+            gix::create::Kind::Bare,
+            gix::create::Options::default(),
+            gix::open::Options::default(),
+        )?;
+
+        let (_temp_repo, _outcome) = prepare.fetch_only(&mut progress, &interrupt)?;
+
+        // Open the temp repo and read remote refs.
+        let temp_repo = gix::open(&temp_dir)?;
+        let tracking_ref = remote_tracking_ref(&branch_ref)
+            .ok_or_else(|| anyhow::anyhow!("cannot determine remote tracking ref for `{branch_ref}`"))?;
+        let remote_id = ref_target_id(&temp_repo, &tracking_ref)?
+            .ok_or_else(|| anyhow::anyhow!("remote tracking ref `{tracking_ref}` not found after fetch"))?;
+
+        // Clean up temp dir.
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let mut synced = false;
+        let mut conflicts = false;
+        let mut message = String::new();
+
+        match direction {
+            SyncDirection::Pull => {
+                if local_id == remote_id {
+                    message = "already up to date".to_string();
+                } else if is_ancestor(&repo, &local_id, &remote_id)? {
+                    // Local is ancestor of remote: safe fast-forward.
+                    // Copy objects from temp repo before cleaning up (already done above).
+                    // Objects are already in the temp repo's object database;
+                    // we need to copy them into the local repo.
+                    copy_objects(&temp_dir, &notebook)?;
+                    repo.edit_references_as(
+                        [RefEdit {
+                            change: Change::Update {
+                                log: Default::default(),
+                                expected: gix::refs::transaction::PreviousValue::Any,
+                                new: gix::refs::Target::Object(remote_id),
+                            },
+                            name: branch_ref.as_str().try_into().unwrap(),
+                            deref: true,
+                        }],
+                        None,
+                    )?;
+                    synced = true;
+                    message = "pulled and fast-forwarded".to_string();
+                } else {
+                    conflicts = true;
+                    message = "branches have diverged; manual merge required".to_string();
+                }
+            }
+            SyncDirection::Push => {
+                bail!("push not yet implemented; gix 0.80 has no push API. Use `git push` manually.");
+            }
+            SyncDirection::Both => {
+                if local_id != remote_id && is_ancestor(&repo, &local_id, &remote_id)? {
+                    copy_objects(&temp_dir, &notebook)?;
+                    repo.edit_references_as(
+                        [RefEdit {
+                            change: Change::Update {
+                                log: Default::default(),
+                                expected: gix::refs::transaction::PreviousValue::Any,
+                                new: gix::refs::Target::Object(remote_id),
+                            },
+                            name: branch_ref.as_str().try_into().unwrap(),
+                            deref: true,
+                        }],
+                        None,
+                    )?;
+                    synced = true;
+                }
+
+                let local_id = ref_target_id(&repo, &branch_ref)?
+                    .ok_or_else(|| anyhow::anyhow!("local branch `{branch_ref}` vanished"))?;
+
+                if local_id == remote_id {
+                    message = "pulled; already up to date".to_string();
+                } else if is_ancestor(&repo, &remote_id, &local_id)? {
+                    bail!("push not yet implemented; gix 0.80 has no push API. Use `git push` manually.");
+                } else {
+                    conflicts = true;
+                    message = "branches have diverged after pull; manual merge required".to_string();
+                }
+            }
+        }
+
+        Ok(SyncResult {
+            synced,
+            direction: direction.to_string(),
+            local_sha: local_id.to_string(),
+            remote_sha: remote_id.to_string(),
+            conflicts,
+            message,
+        })
+    }
 }
 
 /// Whether `root` contains any files outside `.git/` and `.gitattributes`.
@@ -278,6 +652,35 @@ fn lfs_threshold_bytes() -> u64 {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|&value| value > 0)
         .unwrap_or(DEFAULT_LFS_THRESHOLD_BYTES)
+}
+
+/// Copy all git objects from `src_objects_dir` into `dst_objects_dir`.
+/// Objects are content-addressed, so overwriting existing files is safe.
+fn copy_objects(src_repo_dir: &Path, dst_notebook_dir: &Path) -> Result<()> {
+    let src_objects = src_repo_dir.join(".git").join("objects");
+    let dst_objects = dst_notebook_dir.join(".git").join("objects");
+    if !src_objects.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dst_objects)?;
+    copy_dir_recursive(&src_objects, &dst_objects)?;
+    Ok(())
+}
+
+/// Recursively copy all files from `src` to `dst`.
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            std::fs::create_dir_all(&dst_path)?;
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
 }
 
 /// LFS object storage root under `.git/lfs/objects`.

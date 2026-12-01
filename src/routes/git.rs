@@ -1,7 +1,11 @@
 //! Per-notebook git settings API.
 //!
-//! GET    /api/notebooks/{id}/git   → current git state
-//! PUT    /api/notebooks/{id}/git   → update git state
+//! GET    /api/notebooks/{id}/git              → current git state
+//! PUT    /api/notebooks/{id}/git              → update git state
+//! GET    /api/notebooks/{id}/git/remote       → remote config (no token)
+//! PUT    /api/notebooks/{id}/git/remote       → set remote config
+//! POST   /api/notebooks/{id}/git/sync         → manual sync
+//! POST   /api/notebooks/{id}/git/commit       → manual commit
 
 use axum::extract::{Path, State};
 use axum::Json;
@@ -9,6 +13,7 @@ use axum::Json;
 use crate::error::{ApiResult, AppError};
 use crate::routes::db_call;
 use crate::state::AppState;
+use crate::store::git::{SyncDirection, SyncResult};
 use crate::system_db::NotebookGitState;
 
 #[derive(Debug, serde::Deserialize)]
@@ -19,7 +24,9 @@ pub struct GitUpdateRequest {
     pub interval_minutes: Option<i64>,
     pub remote_url: Option<String>,
     pub remote_username: Option<String>,
-    pub remote_token_encrypted: Option<String>,
+    /// Plaintext Git LFS/GitHub token. Server encrypts it before storing.
+    /// Never returned in responses.
+    pub remote_token: Option<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -33,7 +40,43 @@ pub struct GitStateResponse {
     pub pending_changes: bool,
     pub remote_url: String,
     pub remote_username: String,
-    pub remote_token_encrypted: String,
+    /// Whether a credential is stored (the token itself is never returned).
+    pub has_credential: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct RemoteUpdateRequest {
+    pub remote_url: Option<String>,
+    pub remote_username: Option<String>,
+    /// Plaintext GitHub Fine-Grained PAT. Server encrypts it before storing.
+    pub remote_token: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct RemoteResponse {
+    pub remote_url: String,
+    pub remote_username: String,
+    pub has_credential: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct SyncRequest {
+    #[serde(default = "default_sync_direction")]
+    pub direction: SyncDirection,
+}
+
+fn default_sync_direction() -> SyncDirection {
+    SyncDirection::Both
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct SyncApiResponse {
+    pub synced: bool,
+    pub direction: String,
+    pub local_sha: String,
+    pub remote_sha: String,
+    pub conflicts: bool,
+    pub message: String,
 }
 
 pub async fn get(
@@ -67,7 +110,7 @@ pub async fn get(
         pending_changes: pending,
         remote_url: state.remote_url,
         remote_username: state.remote_username,
-        remote_token_encrypted: state.remote_token_encrypted,
+        has_credential: !state.remote_token_encrypted.is_empty(),
     }))
 }
 
@@ -105,13 +148,16 @@ pub async fn put(
                 current.interval_minutes = interval;
             }
             if let Some(url) = body.remote_url {
-                current.remote_url = url;
+                current.remote_url = crate::store::git::strip_token_from_url(&url)?;
             }
             if let Some(username) = body.remote_username {
                 current.remote_username = username;
             }
-            if let Some(token) = body.remote_token_encrypted {
-                current.remote_token_encrypted = token;
+            if let Some(token) = body.remote_token {
+                let base_url = current.remote_url.clone();
+                let username = current.remote_username.clone();
+                current.remote_token_encrypted =
+                    crate::store::git::encrypt_credential(&base_url, &username, &token)?;
             }
             git.save_state(&id, &current)?;
             Ok(Some(current))
@@ -132,7 +178,75 @@ pub async fn put(
         pending_changes: pending,
         remote_url: state.remote_url,
         remote_username: state.remote_username,
-        remote_token_encrypted: state.remote_token_encrypted,
+        has_credential: !state.remote_token_encrypted.is_empty(),
+    }))
+}
+
+/// Remote configuration: GET current, PUT update.
+pub async fn remote_get(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<RemoteResponse>> {
+    let store = state.store.clone();
+    let git = state.git.clone();
+    let outcome = db_call(
+        move || -> anyhow::Result<Option<NotebookGitState>> {
+            if !store.notebook_exists(&id)? {
+                return Ok(None);
+            }
+            Ok(git.state(&id)?)
+        },
+        AppError::Internal,
+    )
+    .await?;
+
+    let state = outcome.ok_or_else(|| AppError::not_found("notebook not found"))?;
+    Ok(Json(RemoteResponse {
+        remote_url: state.remote_url,
+        remote_username: state.remote_username,
+        has_credential: !state.remote_token_encrypted.is_empty(),
+    }))
+}
+
+pub async fn remote_put(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<RemoteUpdateRequest>,
+) -> ApiResult<Json<RemoteResponse>> {
+    let store = state.store.clone();
+    let git = state.git.clone();
+    let outcome = db_call(
+        move || -> anyhow::Result<Option<NotebookGitState>> {
+            if !store.notebook_exists(&id)? {
+                return Ok(None);
+            }
+            let mut current = git.state(&id)?.unwrap_or_else(|| {
+                NotebookGitState::enabled_defaults(&id)
+            });
+            if let Some(url) = body.remote_url {
+                current.remote_url = crate::store::git::strip_token_from_url(&url)?;
+            }
+            if let Some(username) = body.remote_username {
+                current.remote_username = username;
+            }
+            if let Some(token) = body.remote_token {
+                let base_url = current.remote_url.clone();
+                let username = current.remote_username.clone();
+                current.remote_token_encrypted =
+                    crate::store::git::encrypt_credential(&base_url, &username, &token)?;
+            }
+            git.save_state(&id, &current)?;
+            Ok(Some(current))
+        },
+        AppError::Internal,
+    )
+    .await?;
+
+    let state = outcome.ok_or_else(|| AppError::not_found("notebook not found"))?;
+    Ok(Json(RemoteResponse {
+        remote_url: state.remote_url,
+        remote_username: state.remote_username,
+        has_credential: !state.remote_token_encrypted.is_empty(),
     }))
 }
 
@@ -200,6 +314,50 @@ pub async fn commit(
         Some(sha) => Ok(Json(CommitResponse { committed: true, sha: Some(sha) })),
         None => Ok(Json(CommitResponse { committed: false, sha: None })),
     }
+}
+
+/// Manual "Sync now" endpoint.
+pub async fn sync(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<SyncRequest>,
+) -> ApiResult<Json<SyncApiResponse>> {
+    let store = state.store.clone();
+    let git = state.git.clone();
+    let id_check = id.clone();
+    // Verify the notebook exists before attempting a sync.
+    let notebook_exists = db_call(
+        move || store.notebook_exists(&id_check),
+        AppError::Internal,
+    )
+    .await?;
+    if !notebook_exists {
+        return Err(AppError::not_found("notebook not found"));
+    }
+    let outcome = db_call(
+        move || -> anyhow::Result<SyncResult> {
+            let state = git.state(&id)?.ok_or_else(|| {
+                anyhow::anyhow!("git is not enabled for notebook `{id}`")
+            })?;
+            if !state.enabled {
+                return Err(anyhow::anyhow!(
+                    "git is not enabled for notebook `{id}`"
+                ));
+            }
+            git.sync(&id, body.direction)
+        },
+        AppError::Internal,
+    )
+    .await?;
+
+    Ok(Json(SyncApiResponse {
+        synced: outcome.synced,
+        direction: outcome.direction,
+        local_sha: outcome.local_sha,
+        remote_sha: outcome.remote_sha,
+        conflicts: outcome.conflicts,
+        message: outcome.message,
+    }))
 }
 
 #[derive(Debug, serde::Serialize)]
