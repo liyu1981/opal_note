@@ -36,7 +36,7 @@ jobs:
             web/pnpm-lock.yaml
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Set up Zig (shared markdown parser)
         uses: mlugg/setup-zig@v2

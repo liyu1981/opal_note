@@ -41,7 +41,7 @@ COPY --from=lutez /lutez/zig-out/lib/lutez.wasm ./public/lutez.wasm
 RUN pnpm run build
 
 # ---- server ---------------------------------------------------------------
-FROM rust:1.99-bookworm AS server
+FROM rust:1.100.1-bookworm AS server
 WORKDIR /app
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src

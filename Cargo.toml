@@ -2,7 +2,7 @@
 name = "opal-note"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.100.1"
 description = "A server-first, self-hosted notebook that keeps its index in MnesticDB (Datalog)"
 license = "MIT"
 default-run = "opalnote"

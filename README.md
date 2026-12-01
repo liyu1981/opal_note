@@ -70,7 +70,7 @@ next read. Delete the index at any time and it comes back.
 
 ## Quick start
 
-Requirements: Rust 1.85+, Node 22.12+ (or 24), pnpm, a C compiler for the
+Requirements: Rust 1.100.1+, Node 22.12+ (or 24), pnpm, a C compiler for the
 bundled SQLite, and [mkcert](https://github.com/FiloSottile/mkcert) for local
 HTTPS.
 
