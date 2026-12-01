@@ -2,23 +2,34 @@
 //!
 //! Manages `.git/` folders inside notebooks: init, stage-all commits, and
 //! Git LFS cleaning/smudging of large files. Durable state (enabled, user
-//! name/email, interval, last commit) lives in [`crate::system_db::SystemDb`];
-//! this store only touches the filesystem under
-//! `data/notebooks/<notebook>/.git/`.
+//! name/email, interval, last commit, remote) lives in
+//! [`crate::system_db::SystemDb`]; this store only touches the filesystem
+//! under `data/notebooks/<notebook>/`.
+//!
+//! All git plumbing and the remote transport are provided by `grit-lib`
+//! (pure Rust, no external `git` binary): object reads/writes, refs, the
+//! smart-HTTP/local fetch and push transports.
 
+use aes_gcm::aead::Aead;
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use anyhow::{bail, Context, Result};
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce}; // AES-256-GCM for credential encryption
-use aes_gcm::aead::Aead; // needed for encrypt/decrypt
-use base64::engine::Engine; // needed for base64 encode/decode
-use gix::refs::transaction::{Change, RefEdit};
-use gix::{objs, ObjectId, Repository};
-use gix::progress::Discard; // no-op progress reporter for fetch
+use base64::engine::Engine;
+use grit_lib::config::environment::RepositoryOptions;
+use grit_lib::ident::Signature;
+use grit_lib::objects::{FileMode, NewCommit, ObjectKind, ObjectId, TreeEntry};
+use grit_lib::progress::{CancelToken, NullProgress};
+use grit_lib::refs::commit_ref_update_on_store;
+use grit_lib::refs::store::{RawRef, RefName, RefNameRef, RefUpdate};
+use grit_lib::remote::transfer::{FetchOptions, PushOptions, PushRefSpec};
+use grit_lib::remote::{ListRefsOptions, Remote};
+use grit_lib::repo::{InitOptions, Repository};
+use grit_lib::state::HeadState;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
 use crate::system_db::{NotebookGitState, SystemDb};
@@ -162,18 +173,33 @@ fn decrypt_credential(remote_addr: &str, username: &str, encrypted: &str) -> Res
     Ok(String::from_utf8(plaintext)?)
 }
 
-/// Insert a plaintext token into an HTTPS URL as userinfo.
+/// Insert a plaintext token into an HTTPS URL as `username:password` userinfo.
 ///
-/// `https://github.com/user/repo.git` + `mytoken` →
-/// `https://mytoken@github.com/user/repo.git`
-fn insert_token_into_url(url: &str, token: &str) -> Result<String> {
+/// `https://github.com/user/repo.git` + `octocat` + `mytoken` →
+/// `https://octocat:mytoken@github.com/user/repo.git`
+///
+/// Both fields must be set: grit's HTTP transport only builds a Basic auth
+/// header when the URL userinfo is complete (non-empty user *and* password).
+/// An empty username falls back to `x-access-token`, GitHub's conventional
+/// placeholder for token-only authentication.
+fn insert_token_into_url(url: &str, username: &str, token: &str) -> Result<String> {
     let parsed = url::Url::parse(url).map_err(|err| anyhow::anyhow!("invalid remote URL: {err}"))?;
     if parsed.scheme() != "https" {
         bail!("remote URL must use https scheme");
     }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("remote URL missing host"))?;
+    let user = if username.trim().is_empty() {
+        "x-access-token"
+    } else {
+        username.trim()
+    };
     let mut new = url::Url::parse("https://placeholder.invalid")?;
-    new.set_username(token).map_err(|_| anyhow::anyhow!("invalid token"))?;
-    let host = parsed.host_str().ok_or_else(|| anyhow::anyhow!("remote URL missing host"))?;
+    new.set_username(user)
+        .map_err(|_| anyhow::anyhow!("invalid username"))?;
+    new.set_password(Some(token))
+        .map_err(|_| anyhow::anyhow!("invalid token"))?;
     new.set_host(Some(host))
         .map_err(|_| anyhow::anyhow!("invalid host in remote URL"))?;
     if let Some(port) = parsed.port() {
@@ -195,21 +221,33 @@ pub fn strip_token_from_url(url: &str) -> Result<String> {
 
 /// Parsed GitHub remote URL components.
 struct RemoteUrlParts {
+    #[allow(dead_code)]
     owner: String,
+    #[allow(dead_code)]
     repo: String,
 }
 
+/// Validate that `url` is an `https://github.com/owner/repo` remote.
+///
+/// Only GitHub Fine-Grained PATs over HTTPS are supported for authenticated
+/// sync, so a token-carrying remote must point at github.com.
 fn parse_github_repo(url: &str) -> Result<RemoteUrlParts> {
     let parsed = url::Url::parse(url).map_err(|err| anyhow::anyhow!("invalid remote URL: {err}"))?;
     if parsed.scheme() != "https" {
         bail!("remote URL must use https scheme");
     }
-    let host = parsed.host_str().ok_or_else(|| anyhow::anyhow!("remote URL missing host"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("remote URL missing host"))?;
     if host != "github.com" {
         bail!("only github.com remotes are supported");
     }
     let path = parsed.path();
-    let parts: Vec<&str> = path.trim_start_matches('/').trim_end_matches('.').split('/').collect();
+    let parts: Vec<&str> = path
+        .trim_start_matches('/')
+        .trim_end_matches('.')
+        .split('/')
+        .collect();
     if parts.len() < 2 {
         bail!("remote URL must be in the form github.com/owner/repo.git");
     }
@@ -219,72 +257,126 @@ fn parse_github_repo(url: &str) -> Result<RemoteUrlParts> {
     })
 }
 
-/// Default branch name, tried in order.
-const DEFAULT_BRANCHES: &[&str] = &["main", "master"];
-
-/// Resolve the current branch's local ref name (e.g. `refs/heads/main`).
-fn current_branch_ref(repo: &Repository) -> Result<String> {
-    let head = repo.head().map_err(|err| anyhow::anyhow!("failed to read HEAD: {err}"))?;
-    if head.is_unborn() {
-        bail!("HEAD is unborn; no branch to sync");
-    }
-    let name = head.name().to_string();
-    if name.is_empty() {
-        bail!("HEAD has no branch name");
-    }
-    if name.starts_with("refs/heads/") {
-        return Ok(name);
-    }
-    bail!("HEAD is detached at {name}; sync requires a branch");
+/// Open the notebook's repository with its work tree attached.
+fn open_repo(notebook: &Path) -> Result<Repository> {
+    let git_dir = notebook.join(".git");
+    Repository::open(
+        &git_dir,
+        &RepositoryOptions::empty().with_work_tree(notebook),
+    )
+    .with_context(|| format!("opening git repository in {}", notebook.display()))
 }
 
-/// Resolve the remote tracking ref for a branch (e.g. `refs/remotes/origin/main`).
-fn remote_tracking_ref(branch_ref: &str) -> Option<String> {
-    branch_ref.strip_prefix("refs/heads/").map(|b| format!("refs/remotes/origin/{b}"))
-}
-
-/// Get the target object id of a reference, if it exists.
-fn ref_target_id(repo: &Repository, ref_name: &str) -> Result<Option<ObjectId>> {
-    match repo.find_reference(ref_name) {
-        Ok(r) => match r.target() {
-            gix::refs::TargetRef::Object(id) => Ok(Some(id.to_owned())),
-            gix::refs::TargetRef::Symbolic(_) => Ok(None),
-        },
-        Err(_) => Ok(None),
-    }
-}
-
-/// Check whether `ancestor` is an ancestor of `descendant` in the object graph.
+/// Resolve HEAD to `(refname, commit_oid)`.
 ///
-/// Walks the first-parent chain of `descendant` looking for `ancestor`.
-/// This is correct for linear history and follows the first parent of merge
-/// commits, which is sufficient for sync purposes.
+/// A symbolic HEAD yields its branch ref (e.g. `refs/heads/main`); a detached
+/// HEAD yields the literal `HEAD` so callers update it directly. An unborn
+/// branch yields `oid: None`.
+fn head_state(repo: &Repository) -> Result<(String, Option<ObjectId>)> {
+    match repo.references().head()? {
+        HeadState::Branch { refname, oid, .. } => Ok((refname, oid)),
+        HeadState::Detached { oid, .. } => Ok(("HEAD".to_string(), Some(oid))),
+        HeadState::Invalid => bail!("HEAD is invalid"),
+    }
+}
+
+/// HEAD's tree object id, or `None` when HEAD is unborn.
+fn head_tree_id(repo: &Repository) -> Result<Option<ObjectId>> {
+    let head = repo.references().head()?;
+    Ok(head.tree(repo.odb())?)
+}
+
+/// Read a direct ref's target, or `None` when the ref is missing/symbolic.
+fn ref_target_id(repo: &Repository, ref_name: &str) -> Result<Option<ObjectId>> {
+    let name = RefNameRef::new(ref_name)?;
+    match repo.ref_store().read_raw(name)? {
+        Some(RawRef::Direct(oid)) => Ok(Some(oid)),
+        _ => Ok(None),
+    }
+}
+
+/// Whether `ancestor` is an ancestor of `descendant` in the object graph.
+///
+/// Walks every parent edge of `descendant` (merge-aware) with a visited set.
+/// A commit that cannot be read — e.g. one written by an older build whose
+/// parent slot holds a tree oid — stops that branch instead of failing the
+/// whole walk, so sync still reports a definite answer.
 fn is_ancestor(repo: &Repository, ancestor: &ObjectId, descendant: &ObjectId) -> Result<bool> {
     if ancestor == descendant {
         return Ok(true);
     }
-    let mut current = *descendant;
-    let mut seen = std::collections::HashSet::new();
-    seen.insert(current);
-    loop {
-        let commit = repo.find_commit(current).map_err(|err| {
-            anyhow::anyhow!("failed to find commit {current}: {err}")
-        })?;
-        let mut parent_iter = commit.parent_ids();
-        let Some(first_parent) = parent_iter.next() else {
-            return Ok(false);
-        };
-        // Follow first parent only.
-        current = first_parent.to_owned().into();
-        if current == *ancestor {
+    let mut stack = vec![*descendant];
+    let mut seen = BTreeSet::new();
+    while let Some(oid) = stack.pop() {
+        if oid == *ancestor {
             return Ok(true);
         }
-        if !seen.insert(current) {
-            return Ok(false);
+        if !seen.insert(oid) {
+            continue;
         }
+        let Ok(commit) = repo.objects().read_commit(&oid) else {
+            continue;
+        };
+        stack.extend(commit.parents);
     }
+    Ok(false)
 }
 
+/// Rewrite `.gitattributes` if a checkout removed it.
+fn ensure_gitattributes(notebook: &Path) -> Result<()> {
+    let attributes = notebook.join(".gitattributes");
+    if !attributes.exists() {
+        std::fs::write(&attributes, GIT_ATTRIBUTES)
+            .with_context(|| format!("writing {}", attributes.display()))?;
+    }
+    Ok(())
+}
+
+/// Push `branch_ref` to the remote with force-with-lease semantics.
+///
+/// `expected_old` is the remote tip we observed: `Some` pins the update to
+/// that exact value, `None` requires the branch to be absent (create-only).
+/// `force` is always `false` — a stale lease or a non-fast-forward update is
+/// rejected by the remote rather than overwriting someone else's work.
+fn push_branch(
+    remote: &Remote,
+    repo: &Repository,
+    branch_ref: &str,
+    local: ObjectId,
+    expected_old: Option<ObjectId>,
+) -> Result<()> {
+    let base = PushRefSpec::default()
+        .with_src(Some(local))
+        .with_src_ref(Some(branch_ref.to_string()))
+        .with_dst(branch_ref.to_string())
+        .with_force(false);
+    let spec = match expected_old {
+        Some(oid) => base.with_expected_old(Some(oid)),
+        None => base.with_expect_absent(true),
+    };
+    let mut progress = NullProgress;
+    let outcome = remote.push(
+        repo,
+        std::slice::from_ref(&spec),
+        PushOptions::default(),
+        &mut progress,
+        CancelToken::never_ref(),
+        None,
+    )?;
+    if outcome.results.is_empty() {
+        bail!("push of {branch_ref} produced no result");
+    }
+    for result in &outcome.results {
+        if result.status.is_error() {
+            bail!(
+                "push rejected for {}: {}",
+                result.remote_ref,
+                result.message.as_deref().unwrap_or("rejected by remote")
+            );
+        }
+    }
+    Ok(())
+}
 
 /// Wraps durable git state with filesystem operations on a notebook's `.git/`.
 pub struct GitStore {
@@ -350,20 +442,14 @@ impl GitStore {
         if git_dir.is_dir() {
             return Ok(());
         }
-        gix::init(&notebook).with_context(|| {
-            format!("initializing git repository in {}", notebook.display())
-        })?;
-        let attributes = notebook.join(".gitattributes");
-        if !attributes.exists() {
-            std::fs::write(&attributes, GIT_ATTRIBUTES)
-                .with_context(|| format!("writing {}", attributes.display()))?;
-        }
-        Ok(())
+        Repository::init(&notebook, &InitOptions::default())
+            .with_context(|| format!("initializing git repository in {}", notebook.display()))?;
+        ensure_gitattributes(&notebook)
     }
 
-    /// Stage every file under the notebook, clean files at or above the LFS
-    /// threshold into `.git/lfs/objects/` and replace them with pointers, then
-    /// commit if anything changed.
+    /// Stage every file under the notebook — large files become LFS pointer
+    /// blobs without touching the working tree — then commit if anything
+    /// changed.
     ///
     /// Returns the new commit SHA, or `None` when there were no changes.
     pub fn commit(
@@ -373,85 +459,42 @@ impl GitStore {
         email: &str,
         message: &str,
     ) -> Result<Option<String>> {
-        let threshold = lfs_threshold_bytes();
         let notebook = self.notebook_dir(notebook_id)?;
-        let repo = gix::open(&notebook).with_context(|| {
-            format!("opening git repository in {}", notebook.display())
-        })?;
+        let repo = open_repo(&notebook)?;
 
-        // Clean large files into LFS before staging, so the pointer (not the
-        // bytes) is what enters the git object store.
-        clean_lfs_files(&notebook, threshold)?;
-
-        // Build the tree from the working tree (excluding .git/).
+        // Build the tree from the working tree (excluding .git/). Files at or
+        // above the LFS threshold contribute pointer blobs; the real bytes
+        // stay on disk and are cached under .git/lfs/objects/.
         let tree_id = write_tree_from_disk(&repo, &notebook)?;
 
-        // Compare with HEAD's tree: nothing to commit if unchanged.
-        let head_tree_id = head_tree_id(&repo)?;
-        if head_tree_id.as_ref().map_or(false, |id| *id == tree_id) {
+        let (refname, head_oid) = head_state(&repo)?;
+        if head_tree_id(&repo)? == Some(tree_id) {
             return Ok(None);
         }
 
-        let parents: Vec<ObjectId> = head_tree_id.into_iter().collect();
+        let signature = Signature::cleaned(name, email, repo.identity_now())?;
+        let mut commit = NewCommit::new(tree_id, signature.clone(), signature, message);
+        if let Some(parent) = head_oid {
+            commit = commit.with_parents([parent]);
+        }
+        let commit_id = repo.objects().write_commit(&commit)?;
 
-        let now = time_now();
-        let signature = gix::actor::Signature {
-            name: name.into(),
-            email: email.into(),
-            time: now,
-        };
-
-        // Build and write the commit object.
-        let commit = gix::objs::Commit {
-            tree: tree_id,
-            parents: parents.into_iter().collect(),
-            author: signature.clone(),
-            committer: signature.clone(),
-            encoding: None,
-            message: message.into(),
-            extra_headers: Default::default(),
-        };
-        let commit_id = repo.write_object(&commit)?;
-
-        // Update HEAD to point to the new commit. `PreviousValue::Any` means we
-        // always overwrite, which is safe for a single-user local repository.
-        let sig_ref = gix::actor::SignatureRef {
-            name: signature.name.as_ref(),
-            email: signature.email.as_ref(),
-            time: &format!("{} +0000", signature.time.seconds),
-        };
-        use gix::refs::transaction::{Change, RefEdit};
-        repo.edit_references_as(
-            [
-                RefEdit {
-                    change: Change::Update {
-                        log: Default::default(),
-                        expected: gix::refs::transaction::PreviousValue::Any,
-                        new: gix::refs::Target::Object(commit_id.detach()),
-                    },
-                    name: "HEAD".try_into().unwrap(),
-                    deref: true,
-                },
-            ],
-            Some(sig_ref),
+        // Move the branch (or a detached HEAD) to the new commit.
+        let ref_name = RefName::new(&refname)?;
+        commit_ref_update_on_store(
+            repo.ref_store(),
+            RefUpdate::new(ref_name, Some(RawRef::Direct(commit_id))),
         )?;
 
-        // After a successful commit, smudge LFS pointer files back to their
-        // real bytes so the working tree is usable again.
-        let _ = smudge_pointers(&notebook);
-
-        Ok(Some(commit_id.detach().to_string()))
+        Ok(Some(commit_id.to_hex()))
     }
 
     /// Check whether there are unstaged or untracked changes vs HEAD.
     pub fn pending_changes(&self, notebook_id: &str) -> Result<bool> {
         let notebook = self.notebook_dir(notebook_id)?;
-        let repo = gix::open(&notebook).with_context(|| {
-            format!("opening git repository in {}", notebook.display())
-        })?;
+        let repo = open_repo(&notebook)?;
         let tree_id = write_tree_from_disk(&repo, &notebook)?;
-        let head_tree_id = head_tree_id(&repo)?;
-        match head_tree_id {
+        match head_tree_id(&repo)? {
             // No commits yet: changes exist only if there are files to commit.
             None => Ok(has_files(&notebook)?),
             Some(head) => Ok(head != tree_id),
@@ -459,23 +502,28 @@ impl GitStore {
     }
 
     /// Restore LFS pointer files in the working tree to their real bytes from
-    /// the local LFS object cache. Download from a remote is a no-op until a
-    /// remote is configured (phase 2).
+    /// the local LFS object cache. Objects the local cache does not have (the
+    /// remote's, not yet downloadable) stay as pointers.
     pub fn smudge(&self, notebook_id: &str) -> Result<()> {
         let notebook = self.notebook_dir(notebook_id)?;
         smudge_pointers(&notebook)
     }
 
-    /// Sync with the remote GitHub repository.
+    /// Sync with the remote repository.
     ///
-    /// - `Pull`: fetch from remote into a temp bare clone, copy objects into
-    ///   the local repo, then fast-forward the local branch if the remote is
-    ///   ahead. Reports a conflict if branches have diverged.
-    /// - `Push`: not yet implemented (gix 0.80 has no push API). Returns an
-    ///   error explaining the limitation.
-    /// - `Both`: pull first, then report that push is not yet implemented.
+    /// Pull-first, never force-push, all failures returned as errors:
     ///
-    /// Pull-first, never force-push. All failures are returned as errors.
+    /// - Uncommitted work is checkpointed first (a checkout must never
+    ///   silently overwrite local edits).
+    /// - The remote tip is listed first (no object transfer), objects are
+    ///   fetched only when the tips differ, so ancestry can be decided locally.
+    /// - `Pull`: fast-forward the local branch when the remote is ahead;
+    ///   populate an empty local history from the remote; report divergence
+    ///   as a conflict instead of merging.
+    /// - `Push`: update the remote branch with force-with-lease (`Some`
+    ///   pins the observed tip, `None` requires absence); a remote that is
+    ///   ahead or diverged is never overwritten.
+    /// - `Both`: pull first, then push only if the pull left no conflict.
     pub fn sync(&self, notebook_id: &str, direction: SyncDirection) -> Result<SyncResult> {
         let state = self.state(notebook_id)?
             .ok_or_else(|| anyhow::anyhow!("git state not found for notebook `{notebook_id}`"))?;
@@ -483,123 +531,181 @@ impl GitStore {
         if !state.enabled {
             bail!("git is not enabled for notebook `{notebook_id}`");
         }
-
-        // Build the full remote URL with decrypted token embedded as userinfo.
-        let base_url = if state.remote_url.is_empty() {
+        if state.remote_url.trim().is_empty() {
             bail!("no remote URL configured for notebook `{notebook_id}`");
+        }
+
+        // Build the remote URL: an encrypted token becomes `user:token@`
+        // userinfo, which grit's HTTP transport turns into a Basic header.
+        let base_url = strip_token_from_url(&state.remote_url)?;
+        let remote_url = if state.remote_token_encrypted.trim().is_empty() {
+            base_url.clone()
         } else {
-            strip_token_from_url(&state.remote_url)?
+            // Authenticated sync means a Fine-Grained PAT over HTTPS on GitHub.
+            parse_github_repo(&base_url)?;
+            let token = decrypt_credential(
+                &base_url,
+                &state.remote_username,
+                &state.remote_token_encrypted,
+            )?;
+            insert_token_into_url(&base_url, &state.remote_username, &token)?
         };
 
-        let remote_url = if !state.remote_token_encrypted.is_empty() && !state.remote_username.is_empty()
-        {
-            let token = decrypt_credential(&base_url, &state.remote_username, &state.remote_token_encrypted)?;
-            insert_token_into_url(&base_url, &token)?
-        } else {
-            base_url.clone()
-        };
+        // Make sure the repository exists, then commit any pending work so the
+        // checkout below can only touch files the remote actually changed.
+        self.init(notebook_id)?;
+        if self.pending_changes(notebook_id)? {
+            let name = state.git_user_name.trim();
+            let email = state.git_user_email.trim();
+            if name.is_empty() || email.is_empty() {
+                bail!(
+                    "uncommitted changes; set the git user name and email \
+                     (or commit) before syncing"
+                );
+            }
+            self.commit(notebook_id, name, email, "OpalNote pre-sync checkpoint")?;
+        }
 
         let notebook = self.notebook_dir(notebook_id)?;
-        let repo = gix::open(&notebook).with_context(|| {
-            format!("opening git repository in {}", notebook.display())
-        })?;
+        let repo = open_repo(&notebook)?;
+        let (branch_ref, mut local_oid) = head_state(&repo)?;
+        if !branch_ref.starts_with("refs/heads/") {
+            bail!("HEAD is detached at {branch_ref}; sync requires a branch");
+        }
+        let short = branch_ref.trim_start_matches("refs/heads/").to_string();
 
-        let branch_ref = current_branch_ref(&repo)?;
-        let local_id = ref_target_id(&repo, &branch_ref)?
-            .ok_or_else(|| anyhow::anyhow!("local branch `{branch_ref}` has no target"))?;
-
-        // Fetch from remote into a temp bare clone.
-        let temp_dir = std::env::temp_dir().join(format!("opalnote-git-sync-{}", notebook_id));
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir)?;
-
-        let mut progress = Discard;
-        let interrupt = AtomicBool::new(false);
-
-        let mut prepare = gix::clone::PrepareFetch::new(
-            remote_url.as_str(),
-            &temp_dir,
-            gix::create::Kind::Bare,
-            gix::create::Options::default(),
-            gix::open::Options::default(),
+        // Cheap listing first: the remote tip decides everything (up-to-date,
+        // lease, ancestry) and costs no object transfer.
+        let remote = Remote::from_url(&remote_url)?;
+        let listing = remote.list_refs(
+            Some(&repo),
+            &ListRefsOptions::default().with_heads(true),
+            None,
         )?;
+        let mut remote_oid = listing
+            .iter()
+            .find(|r| r.name == branch_ref)
+            .map(|r| r.oid);
 
-        let (_temp_repo, _outcome) = prepare.fetch_only(&mut progress, &interrupt)?;
-
-        // Open the temp repo and read remote refs.
-        let temp_repo = gix::open(&temp_dir)?;
-        let tracking_ref = remote_tracking_ref(&branch_ref)
-            .ok_or_else(|| anyhow::anyhow!("cannot determine remote tracking ref for `{branch_ref}`"))?;
-        let remote_id = ref_target_id(&temp_repo, &tracking_ref)?
-            .ok_or_else(|| anyhow::anyhow!("remote tracking ref `{tracking_ref}` not found after fetch"))?;
-
-        // Clean up temp dir.
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        // Ancestry and fast-forward both need the remote's commits locally.
+        if remote_oid.is_some() && remote_oid != local_oid {
+            let tracking = format!("refs/remotes/origin/{short}");
+            let mut opts = FetchOptions::new();
+            opts.refspecs = vec![format!("+{branch_ref}:{tracking}")];
+            let mut progress = NullProgress;
+            remote
+                .fetch(&repo, opts, &mut progress, CancelToken::never_ref(), None)
+                .with_context(|| format!("fetching `{branch_ref}` from remote"))?;
+            // The tracking ref is the authoritative post-fetch tip.
+            if let Some(oid) = ref_target_id(&repo, &tracking)? {
+                remote_oid = Some(oid);
+            }
+        }
 
         let mut synced = false;
         let mut conflicts = false;
         let mut message = String::new();
 
-        match direction {
-            SyncDirection::Pull => {
-                if local_id == remote_id {
+        // ---- PULL ----
+        if matches!(direction, SyncDirection::Pull | SyncDirection::Both) {
+            match (local_oid, remote_oid) {
+                (_, None) => {
+                    message = format!("remote has no branch `{short}`");
+                }
+                (None, Some(target)) => {
+                    // Empty local history: populate the worktree from remote.
+                    let tree = repo.objects().commit_tree(&target)?;
+                    let mut progress = NullProgress;
+                    repo.checkout()
+                        .checkout(None, &tree, &mut progress, CancelToken::never_ref())?;
+                    let name = RefName::new(&branch_ref)?;
+                    commit_ref_update_on_store(
+                        repo.ref_store(),
+                        RefUpdate::new(name, Some(RawRef::Direct(target))),
+                    )?;
+                    ensure_gitattributes(&notebook)?;
+                    smudge_pointers(&notebook)?;
+                    local_oid = Some(target);
+                    synced = true;
+                    message = "cloned remote content".to_string();
+                }
+                (Some(local), Some(target)) if local == target => {
+                    synced = true;
                     message = "already up to date".to_string();
-                } else if is_ancestor(&repo, &local_id, &remote_id)? {
-                    // Local is ancestor of remote: safe fast-forward.
-                    // Copy objects from temp repo before cleaning up (already done above).
-                    // Objects are already in the temp repo's object database;
-                    // we need to copy them into the local repo.
-                    copy_objects(&temp_dir, &notebook)?;
-                    repo.edit_references_as(
-                        [RefEdit {
-                            change: Change::Update {
-                                log: Default::default(),
-                                expected: gix::refs::transaction::PreviousValue::Any,
-                                new: gix::refs::Target::Object(remote_id),
-                            },
-                            name: branch_ref.as_str().try_into().unwrap(),
-                            deref: true,
-                        }],
-                        None,
-                    )?;
-                    synced = true;
-                    message = "pulled and fast-forwarded".to_string();
-                } else {
-                    conflicts = true;
-                    message = "branches have diverged; manual merge required".to_string();
+                }
+                (Some(local), Some(target)) => {
+                    if is_ancestor(&repo, &local, &target)? {
+                        // Safe fast-forward: update files first, then the ref,
+                        // so an interrupted pull never leaves HEAD ahead of
+                        // the working tree.
+                        let old_tree = head_tree_id(&repo)?;
+                        let new_tree = repo.objects().commit_tree(&target)?;
+                        if old_tree != Some(new_tree) {
+                            let mut progress = NullProgress;
+                            repo.checkout().checkout(
+                                old_tree.as_ref(),
+                                &new_tree,
+                                &mut progress,
+                                CancelToken::never_ref(),
+                            )?;
+                        }
+                        let name = RefName::new(&branch_ref)?;
+                        commit_ref_update_on_store(
+                            repo.ref_store(),
+                            RefUpdate::new(name, Some(RawRef::Direct(target))),
+                        )?;
+                        ensure_gitattributes(&notebook)?;
+                        smudge_pointers(&notebook)?;
+                        local_oid = Some(target);
+                        synced = true;
+                        message = "pulled and fast-forwarded".to_string();
+                    } else if is_ancestor(&repo, &target, &local)? {
+                        synced = true;
+                        message = "local is ahead of remote; push to update".to_string();
+                    } else {
+                        conflicts = true;
+                        message = "branches have diverged; manual merge required".to_string();
+                    }
                 }
             }
-            SyncDirection::Push => {
-                bail!("push not yet implemented; gix 0.80 has no push API. Use `git push` manually.");
-            }
-            SyncDirection::Both => {
-                if local_id != remote_id && is_ancestor(&repo, &local_id, &remote_id)? {
-                    copy_objects(&temp_dir, &notebook)?;
-                    repo.edit_references_as(
-                        [RefEdit {
-                            change: Change::Update {
-                                log: Default::default(),
-                                expected: gix::refs::transaction::PreviousValue::Any,
-                                new: gix::refs::Target::Object(remote_id),
-                            },
-                            name: branch_ref.as_str().try_into().unwrap(),
-                            deref: true,
-                        }],
-                        None,
-                    )?;
-                    synced = true;
+        }
+
+        // ---- PUSH ----
+        // Skipped entirely when the pull phase found a conflict: pushing on top
+        // of a diverged history would need a force, which we never do.
+        if matches!(direction, SyncDirection::Push | SyncDirection::Both) && !conflicts {
+            match (local_oid, remote_oid) {
+                (None, _) => {
+                    if message.is_empty() {
+                        message = "nothing to push (no local commits)".to_string();
+                    }
                 }
-
-                let local_id = ref_target_id(&repo, &branch_ref)?
-                    .ok_or_else(|| anyhow::anyhow!("local branch `{branch_ref}` vanished"))?;
-
-                if local_id == remote_id {
-                    message = "pulled; already up to date".to_string();
-                } else if is_ancestor(&repo, &remote_id, &local_id)? {
-                    bail!("push not yet implemented; gix 0.80 has no push API. Use `git push` manually.");
-                } else {
-                    conflicts = true;
-                    message = "branches have diverged after pull; manual merge required".to_string();
+                (Some(local), None) => {
+                    push_branch(&remote, &repo, &branch_ref, local, None)?;
+                    remote_oid = Some(local);
+                    synced = true;
+                    message = "pushed (created remote branch)".to_string();
+                }
+                (Some(local), Some(target)) if local == target => {
+                    if message.is_empty() {
+                        synced = true;
+                        message = "already up to date".to_string();
+                    }
+                }
+                (Some(local), Some(target)) => {
+                    if is_ancestor(&repo, &target, &local)? {
+                        push_branch(&remote, &repo, &branch_ref, local, Some(target))?;
+                        remote_oid = Some(local);
+                        synced = true;
+                        message = "pushed".to_string();
+                    } else if is_ancestor(&repo, &local, &target)? {
+                        if message.is_empty() {
+                            message = "remote is ahead of local; pull first".to_string();
+                        }
+                    } else {
+                        conflicts = true;
+                        message = "branches have diverged; pull first".to_string();
+                    }
                 }
             }
         }
@@ -607,8 +713,8 @@ impl GitStore {
         Ok(SyncResult {
             synced,
             direction: direction.to_string(),
-            local_sha: local_id.to_string(),
-            remote_sha: remote_id.to_string(),
+            local_sha: local_oid.map(|oid| oid.to_hex()).unwrap_or_default(),
+            remote_sha: remote_oid.map(|oid| oid.to_hex()).unwrap_or_default(),
             conflicts,
             message,
         })
@@ -633,18 +739,6 @@ fn has_files(root: &Path) -> Result<bool> {
     Ok(false)
 }
 
-/// Current time as a `gix::actor::Signature` timestamp.
-fn time_now() -> gix::date::Time {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    gix::date::Time {
-        seconds: now,
-        offset: 0,
-    }
-}
-
 /// Threshold (bytes) at or above which a file is stored via Git LFS.
 fn lfs_threshold_bytes() -> u64 {
     std::env::var("OPALNOTE_GIT_LFS_THRESHOLD_BYTES")
@@ -652,35 +746,6 @@ fn lfs_threshold_bytes() -> u64 {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|&value| value > 0)
         .unwrap_or(DEFAULT_LFS_THRESHOLD_BYTES)
-}
-
-/// Copy all git objects from `src_objects_dir` into `dst_objects_dir`.
-/// Objects are content-addressed, so overwriting existing files is safe.
-fn copy_objects(src_repo_dir: &Path, dst_notebook_dir: &Path) -> Result<()> {
-    let src_objects = src_repo_dir.join(".git").join("objects");
-    let dst_objects = dst_notebook_dir.join(".git").join("objects");
-    if !src_objects.is_dir() {
-        return Ok(());
-    }
-    std::fs::create_dir_all(&dst_objects)?;
-    copy_dir_recursive(&src_objects, &dst_objects)?;
-    Ok(())
-}
-
-/// Recursively copy all files from `src` to `dst`.
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        if src_path.is_dir() {
-            std::fs::create_dir_all(&dst_path)?;
-            copy_dir_recursive(&src_path, &dst_path)?;
-        } else {
-            std::fs::copy(&src_path, &dst_path)?;
-        }
-    }
-    Ok(())
 }
 
 /// LFS object storage root under `.git/lfs/objects`.
@@ -693,12 +758,27 @@ fn lfs_object_path(lfs_root: &Path, oid: &str) -> PathBuf {
     lfs_root.join(&oid[0..2]).join(&oid[2..4]).join(oid)
 }
 
-/// Stream-hash every file at or above the threshold, store it in
-/// `.git/lfs/objects/<oid[0..2]>/<oid[2..4]>/<oid>`, and rewrite the working
-/// tree file as an LFS pointer. Files already containing a valid pointer are
-/// left alone.
+/// Hash `path`, cache its bytes under `.git/lfs/objects/`, and return the
+/// pointer describing them. Idempotent: an object already in the cache is not
+/// copied again.
+fn store_lfs_object(path: &Path, lfs: &Path) -> Result<Pointer> {
+    let pointer = clean(path)?;
+    let object_path = lfs_object_path(lfs, &pointer.oid);
+    if !object_path.exists() {
+        if let Some(parent) = object_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating lfs object dir {}", parent.display()))?;
+        }
+        std::fs::copy(path, &object_path)
+            .with_context(|| format!("storing lfs object {}", object_path.display()))?;
+    }
+    Ok(pointer)
+}
+
+/// Hash a single file into an LFS pointer without modifying it.
+#[cfg(test)]
 fn clean_lfs_files(notebook: &Path, threshold: u64) -> Result<()> {
-    let lfs_root = lfs_root(notebook);
+    let lfs = lfs_root(notebook);
     for entry in walk_files(notebook)? {
         let rel = match entry.strip_prefix(notebook) {
             Ok(rel) => rel,
@@ -722,7 +802,7 @@ fn clean_lfs_files(notebook: &Path, threshold: u64) -> Result<()> {
             }
         }
         let Pointer { oid, size } = clean(&entry)?;
-        let object_path = lfs_object_path(&lfs_root, &oid);
+        let object_path = lfs_object_path(&lfs, &oid);
         if !object_path.exists() {
             if let Some(parent) = object_path.parent() {
                 std::fs::create_dir_all(parent)
@@ -733,13 +813,12 @@ fn clean_lfs_files(notebook: &Path, threshold: u64) -> Result<()> {
         }
         std::fs::write(&entry, pointer_content(&oid, size))
             .with_context(|| format!("rewriting {} as lfs pointer", entry.display()))?;
-        let _ = size;
     }
     Ok(())
 }
 
-/// Clean a single file into the LFS object store: stream-hash it, copy the
-/// bytes to `.git/lfs/objects/...`, and return its `Pointer`.
+/// Stream-hash a file and describe it as an LFS pointer. The file itself is
+/// not modified.
 pub fn clean(path: &Path) -> Result<Pointer> {
     let metadata = std::fs::metadata(path)
         .with_context(|| format!("reading metadata {}", path.display()))?;
@@ -751,7 +830,7 @@ pub fn clean(path: &Path) -> Result<Pointer> {
 /// Restore every LFS pointer file under `notebook` to its real bytes from the
 /// local LFS object cache. Files that are not valid pointers are left alone.
 fn smudge_pointers(notebook: &Path) -> Result<()> {
-    let lfs_root = lfs_root(notebook);
+    let lfs = lfs_root(notebook);
     for entry in walk_files(notebook)? {
         let rel = match entry.strip_prefix(notebook) {
             Ok(rel) => rel,
@@ -766,10 +845,10 @@ fn smudge_pointers(notebook: &Path) -> Result<()> {
         let Some(Pointer { oid, size }) = parse_pointer(&content) else {
             continue;
         };
-        let object_path = lfs_object_path(&lfs_root, &oid);
+        let object_path = lfs_object_path(&lfs, &oid);
         if !object_path.exists() {
-            // No local copy and no remote configured: leave the pointer in
-            // place (phase 2 will download from the remote).
+            // No local copy: leave the pointer in place (a remote download is
+            // not implemented; the file stays usable as a link target).
             continue;
         }
         // Verify the cached object's size matches the pointer.
@@ -833,12 +912,13 @@ fn walk_files(root: &Path) -> Result<Vec<std::path::PathBuf>> {
 
 /// SHA-256 of a file, streamed so large files are never fully buffered.
 fn stream_sha256(path: &Path) -> Result<String> {
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("reading {}", path.display()))?;
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
     loop {
-        let n = file.read(&mut buf)
+        let n = file
+            .read(&mut buf)
             .with_context(|| format!("reading {}", path.display()))?;
         if n == 0 {
             break;
@@ -846,6 +926,78 @@ fn stream_sha256(path: &Path) -> Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// The blob bytes a tree entry should hold for `path`.
+///
+/// Small files are their own bytes. Files at or above the LFS threshold become
+/// `pointer_content` — their bytes are streamed into `.git/lfs/objects/` but
+/// the working-tree file is left untouched, so the tree matches what a
+/// clean-filtered `git add` would produce while the file stays usable on disk.
+/// An already-pointer file (e.g. freshly pulled, object not local) is its own
+/// bytes too: the pointer *is* the blob.
+fn git_blob_bytes(path: &Path, lfs: &Path, threshold: u64) -> Result<Vec<u8>> {
+    let size = std::fs::metadata(path)
+        .with_context(|| format!("reading metadata {}", path.display()))?
+        .len();
+    if size < threshold {
+        return Ok(std::fs::read(path)?);
+    }
+    // A genuine LFS pointer is ~130 bytes, so anything larger cannot be one;
+    // the small-file check only fires when the threshold is configured tiny.
+    if size <= 512 {
+        let data = std::fs::read(path)?;
+        if parse_pointer(&data).is_some() {
+            return Ok(data);
+        }
+    }
+    let pointer = store_lfs_object(path, lfs)?;
+    Ok(pointer_content(&pointer.oid, pointer.size).into_bytes())
+}
+
+/// Write a git tree object representing the current state of `root` (excluding
+/// `.git/`), writing all blobs and subtrees to the object store. Returns the
+/// root tree's object id.
+fn write_tree_from_disk(repo: &Repository, root: &Path) -> Result<ObjectId> {
+    let threshold = lfs_threshold_bytes();
+    let lfs = lfs_root(root);
+    let entries = collect_tree_entries(repo, root, &lfs, threshold)?;
+    Ok(repo.objects().write_tree(entries)?)
+}
+
+/// Recursively collect tree entries: for each file, write a blob; for each
+/// directory, recurse and write a subtree. Sorting and validation are
+/// `write_tree`'s job.
+fn collect_tree_entries(
+    repo: &Repository,
+    dir: &Path,
+    lfs: &Path,
+    threshold: u64,
+) -> Result<Vec<TreeEntry>> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        // Skip .git/ directories entirely.
+        if path.file_name().is_some_and(|name| name == ".git") {
+            continue;
+        }
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("invalid file name"))?;
+
+        if path.is_dir() {
+            let sub = collect_tree_entries(repo, &path, lfs, threshold)?;
+            let oid = repo.objects().write_tree(sub)?;
+            entries.push(TreeEntry::new(name, FileMode::TREE, oid));
+        } else if path.is_file() {
+            let data = git_blob_bytes(&path, lfs, threshold)?;
+            let oid = repo.objects().write(ObjectKind::Blob, &data)?;
+            entries.push(TreeEntry::new(name, FileMode::REGULAR, oid));
+        }
+    }
+    Ok(entries)
 }
 
 /// Git LFS Batch API request body.
@@ -873,6 +1025,7 @@ struct BatchResponse {
 #[derive(Deserialize)]
 struct BatchObjectResponse {
     oid: String,
+    #[allow(dead_code)]
     size: u64,
     /// The upload action (href + header) when `operation` is `upload`.
     actions: Option<BatchActions>,
@@ -948,153 +1101,21 @@ pub async fn upload(
             tracing::warn!(oid = %obj.oid, "no local data for lfs upload");
             continue;
         };
-        let mut req = http
-            .put(&actions.upload.href)
-            .body(data.clone());
+        let mut req = http.put(&actions.upload.href).body(data.clone());
         for (k, v) in actions.upload.header.iter().flatten() {
             req = req.header(k, v);
         }
         let resp = req.send().await?;
         if !resp.status().is_success() {
-            bail!(
-                "lfs upload of {} returned {}",
-                obj.oid,
-                resp.status()
-            );
+            bail!("lfs upload of {} returned {}", obj.oid, resp.status());
         }
     }
     Ok(())
 }
 
-/// A byte buffer that `gix` will treat as a tree object (not a blob).
-struct TreeBytes(Vec<u8>);
-impl gix::objs::WriteTo for TreeBytes {
-    fn write_to(&self, out: &mut dyn Write) -> std::io::Result<()> {
-        out.write_all(&self.0)
-    }
-    fn kind(&self) -> gix::objs::Kind {
-        gix::objs::Kind::Tree
-    }
-    fn size(&self) -> u64 {
-        self.0.len() as u64
-    }
-}
-
-/// Write a git tree object representing the current state of `root` (excluding
-/// `.git/`), writing all blobs and subtrees to the object store. Returns the
-/// root tree's object id.
-fn write_tree_from_disk(repo: &Repository, root: &Path) -> Result<ObjectId> {
-    let entries = collect_tree_entries(repo, root, root)?;
-    // Sort entries by name for deterministic tree encoding.
-    let mut entries: Vec<(String, ObjectId, bool)> = entries;
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut buf = Vec::new();
-    for (name, oid, is_dir) in entries {
-        let mode: &[u8] = if is_dir { b"40000" } else { b"100644" };
-        buf.extend_from_slice(mode);
-        buf.push(b' ');
-        buf.extend_from_slice(name.as_bytes());
-        buf.push(0);
-        buf.extend_from_slice(oid.as_slice());
-    }
-
-    let id = repo.write_object(TreeBytes(buf))?;
-    Ok(id.detach())
-}
-
-/// Recursively collect tree entries: for each file, write a blob; for each
-/// directory, recurse and write a subtree.
-fn collect_tree_entries(
-    repo: &Repository,
-    _root: &Path,
-    dir: &Path,
-) -> Result<Vec<(String, ObjectId, bool)>> {
-    let mut entries = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        // Skip .git/ directories entirely.
-        if path.file_name().is_some_and(|name| name == ".git") {
-            continue;
-        }
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| anyhow::anyhow!("invalid file name"))?;
-
-        if path.is_dir() {
-            let subtree_buf = encode_tree(subtree_entries(repo, &path)?)?;
-            let subtree_id = repo.write_object(TreeBytes(subtree_buf))?;
-            entries.push((name, subtree_id.detach(), true));
-        } else if path.is_file() {
-            let data = std::fs::read(&path)?;
-            let blob_id = repo.write_object(objs::BlobRef::from_bytes(&data)?)?;
-            entries.push((name, blob_id.detach(), false));
-        }
-    }
-    Ok(entries)
-}
-
-/// Encode a list of tree entries in git tree format.
-fn encode_tree(entries: Vec<(String, ObjectId, bool)>) -> Result<Vec<u8>> {
-    let mut entries = entries;
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut buf = Vec::new();
-    for (name, oid, is_dir) in entries {
-        let mode: &[u8] = if is_dir { b"40000" } else { b"100644" };
-        buf.extend_from_slice(mode);
-        buf.push(b' ');
-        buf.extend_from_slice(name.as_bytes());
-        buf.push(0);
-        buf.extend_from_slice(oid.as_slice());
-    }
-    Ok(buf)
-}
-
-/// Collect subtree entries (helper to avoid recursive lifetime issues).
-fn subtree_entries(repo: &Repository, dir: &Path) -> Result<Vec<(String, ObjectId, bool)>> {
-    let mut entries = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        // Skip .git/ directories entirely.
-        if path.file_name().is_some_and(|name| name == ".git") {
-            continue;
-        }
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| anyhow::anyhow!("invalid file name"))?;
-        if path.is_dir() {
-            let sub = subtree_entries(repo, &path)?;
-            let buf = encode_tree(sub)?;
-            let id = repo.write_object(TreeBytes(buf))?;
-            entries.push((name, id.detach(), true));
-        } else if path.is_file() {
-            let data = std::fs::read(&path)?;
-            let id = repo.write_object(objs::BlobRef::from_bytes(&data)?)?;
-            entries.push((name, id.detach(), false));
-        }
-    }
-    Ok(entries)
-}
-
-/// HEAD's tree object id, or `None` if HEAD is unborn.
-fn head_tree_id(repo: &Repository) -> Result<Option<ObjectId>> {
-    let mut head = repo.head()?;
-    if head.is_unborn() {
-        return Ok(None);
-    }
-    let commit = head.peel_to_commit()?;
-    let tree = commit.tree()?;
-    Ok(Some(tree.id().to_owned().into()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use tempfile::tempdir;
 
     fn make_store(dir: &tempfile::TempDir) -> GitStore {
@@ -1147,11 +1168,7 @@ mod tests {
         assert_eq!(std::fs::read(notebook.join("small.txt")).unwrap(), b"hello");
 
         // Already a pointer: left alone.
-        std::fs::write(
-            notebook.join("ptr.bin"),
-            pointer_content("aaaa", 42),
-        )
-        .unwrap();
+        std::fs::write(notebook.join("ptr.bin"), pointer_content("aaaa", 42)).unwrap();
         clean_lfs_files(&notebook, DEFAULT_LFS_THRESHOLD_BYTES).unwrap();
         assert!(parse_pointer(&std::fs::read(notebook.join("ptr.bin")).unwrap()).is_some());
     }
@@ -1263,5 +1280,165 @@ mod tests {
         assert!(json.contains("\"transfers\":[\"basic\"]"));
         assert!(json.contains("\"oid\":\"abc\""));
         assert!(json.contains("\"size\":42"));
+    }
+
+    /// Build a state row pointing at a local bare remote (grit's local
+    /// transport — no network, no token, so no GitHub validation applies).
+    fn remote_state(notebook: &str, remote: &Path) -> NotebookGitState {
+        let mut state = NotebookGitState::enabled_defaults(notebook);
+        state.git_user_name = "Test".to_string();
+        state.git_user_email = "test@example.com".to_string();
+        state.remote_url = format!("file://{}", remote.display());
+        state
+    }
+
+    /// Read a direct ref from any repository (worktree or bare).
+    fn ref_hex(repo: &Repository, name: &str) -> Option<String> {
+        ref_target_id(repo, name).unwrap().map(|oid| oid.to_hex())
+    }
+
+    #[test]
+    fn sync_push_and_pull_with_local_remote() {
+        let dir = tempdir().unwrap();
+        let store = make_store(&dir);
+
+        // A bare remote on disk.
+        let remote_dir = dir.path().join("remote.git");
+        Repository::init(
+            &remote_dir,
+            &InitOptions::new().with_bare(true).with_initial_branch("main"),
+        )
+        .unwrap();
+
+        // First notebook: one commit, pushed to the (empty) remote.
+        let nb1 = store.notebook_dir("nb1").unwrap();
+        std::fs::create_dir_all(&nb1).unwrap();
+        store.init("nb1").unwrap();
+        std::fs::write(nb1.join("a.txt"), b"one").unwrap();
+        let first = store
+            .commit("nb1", "Test", "test@example.com", "first")
+            .unwrap()
+            .unwrap();
+        store.save_state("nb1", &remote_state("nb1", &remote_dir)).unwrap();
+
+        let out = store.sync("nb1", SyncDirection::Push).unwrap();
+        assert!(out.synced, "{}", out.message);
+        assert!(!out.conflicts, "{}", out.message);
+        assert_eq!(out.local_sha, first);
+
+        let bare = Repository::open(&remote_dir, &RepositoryOptions::empty()).unwrap();
+        assert_eq!(ref_hex(&bare, "refs/heads/main").as_deref(), Some(first.as_str()));
+
+        // Second notebook: empty history, pulls (populates) from the remote.
+        let nb2 = store.notebook_dir("nb2").unwrap();
+        std::fs::create_dir_all(&nb2).unwrap();
+        store.init("nb2").unwrap();
+        store.save_state("nb2", &remote_state("nb2", &remote_dir)).unwrap();
+
+        let out = store.sync("nb2", SyncDirection::Pull).unwrap();
+        assert!(out.synced, "{}", out.message);
+        assert!(!out.conflicts, "{}", out.message);
+        assert_eq!(std::fs::read(nb2.join("a.txt")).unwrap(), b"one".to_vec());
+
+        // nb2 advances the remote; nb1 fast-forwards on pull.
+        std::fs::write(nb2.join("a.txt"), b"two").unwrap();
+        let second = store
+            .commit("nb2", "Test", "test@example.com", "second")
+            .unwrap()
+            .unwrap();
+        let out = store.sync("nb2", SyncDirection::Push).unwrap();
+        assert!(out.synced, "{}", out.message);
+
+        let out = store.sync("nb1", SyncDirection::Pull).unwrap();
+        assert!(out.synced, "{}", out.message);
+        assert!(!out.conflicts, "{}", out.message);
+        assert_eq!(out.local_sha, second);
+        assert_eq!(std::fs::read(nb1.join("a.txt")).unwrap(), b"two".to_vec());
+
+        // Diverged histories: the pull reports a conflict and Both must not
+        // push on top of it (never force-push).
+        std::fs::write(nb1.join("local.txt"), b"local").unwrap();
+        store
+            .commit("nb1", "Test", "test@example.com", "local work")
+            .unwrap();
+        std::fs::write(nb2.join("other.txt"), b"other").unwrap();
+        let other = store
+            .commit("nb2", "Test", "test@example.com", "other work")
+            .unwrap()
+            .unwrap();
+
+        let out = store.sync("nb2", SyncDirection::Push).unwrap();
+        assert!(out.synced, "{}", out.message); // nb2 is strictly ahead → OK
+
+        let out = store.sync("nb1", SyncDirection::Both).unwrap();
+        assert!(out.conflicts, "{}", out.message);
+        assert!(!out.synced, "{}", out.message);
+        // The remote still holds nb2's tip: nothing was overwritten.
+        let bare = Repository::open(&remote_dir, &RepositoryOptions::empty()).unwrap();
+        assert_eq!(ref_hex(&bare, "refs/heads/main").as_deref(), Some(other.as_str()));
+    }
+
+    #[test]
+    fn sync_push_reports_remote_ahead_instead_of_force() {
+        let dir = tempdir().unwrap();
+        let store = make_store(&dir);
+
+        let remote_dir = dir.path().join("remote.git");
+        Repository::init(
+            &remote_dir,
+            &InitOptions::new().with_bare(true).with_initial_branch("main"),
+        )
+        .unwrap();
+
+        let nb1 = store.notebook_dir("nb1").unwrap();
+        std::fs::create_dir_all(&nb1).unwrap();
+        store.init("nb1").unwrap();
+        std::fs::write(nb1.join("a.txt"), b"one").unwrap();
+        store
+            .commit("nb1", "Test", "test@example.com", "first")
+            .unwrap();
+        store.save_state("nb1", &remote_state("nb1", &remote_dir)).unwrap();
+        store.sync("nb1", SyncDirection::Push).unwrap();
+
+        // nb2 pulls, then advances the remote.
+        let nb2 = store.notebook_dir("nb2").unwrap();
+        std::fs::create_dir_all(&nb2).unwrap();
+        store.init("nb2").unwrap();
+        store.save_state("nb2", &remote_state("nb2", &remote_dir)).unwrap();
+        store.sync("nb2", SyncDirection::Pull).unwrap();
+        std::fs::write(nb2.join("b.txt"), b"from nb2").unwrap();
+        store
+            .commit("nb2", "Test", "test@example.com", "nb2 work")
+            .unwrap();
+        store.sync("nb2", SyncDirection::Push).unwrap();
+
+        // nb1 is behind: a push must refuse (pull first), not force.
+        let out = store.sync("nb1", SyncDirection::Push).unwrap();
+        assert!(!out.synced, "{}", out.message);
+        assert!(!out.conflicts, "{}", out.message);
+        assert!(out.message.contains("pull first"), "{}", out.message);
+    }
+
+    #[test]
+    fn insert_token_builds_complete_userinfo() {
+        let url = insert_token_into_url(
+            "https://github.com/owner/repo.git",
+            "octocat",
+            "github_pat_abc",
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "https://octocat:github_pat_abc@github.com/owner/repo.git"
+        );
+
+        // An empty username still yields complete userinfo (grit requires a
+        // non-empty password too, otherwise no auth header is built).
+        let url =
+            insert_token_into_url("https://github.com/owner/repo.git", "", "tok").unwrap();
+        assert!(url.starts_with("https://x-access-token:tok@github.com/"));
+
+        // Non-HTTPS is rejected: the token only ever goes into an HTTPS URL.
+        assert!(insert_token_into_url("http://github.com/o/r.git", "u", "t").is_err());
     }
 }
