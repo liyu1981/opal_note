@@ -16,11 +16,12 @@ Make each notebook optionally a git repository, managed entirely in-process:
   local remote transport, plus a small own Git LFS client for the local cache
   and Batch API transfer. No external `git` binary required.
 
-Non-goals: LFS object **upload/download** over HTTP is designed but not wired
-(`batch()`/`upload()` exist, nothing calls them yet) — a pushed large file is a
-pointer whose object lives only in the local `.git/lfs/objects/` cache. SSH and
-non-GitHub remotes are out of scope: authenticated sync accepts only
-`https://github.com/...` with a Fine-Grained PAT.
+Non-goals: LFS object **download** over HTTP — a pull that brings pointers the
+local cache lacks leaves them as pointers. SSH and non-GitHub remotes are out
+of scope: authenticated sync accepts only `https://github.com/...` with a
+Fine-Grained PAT. Upload is wired: every push whose tip the remote now shares
+mirrors the local `.git/lfs/objects/` cache to the remote's LFS endpoint, so a
+clone gets bytes with its pointers.
 
 ## Implementation status
 
@@ -30,7 +31,7 @@ migration):
 1. **Per-notebook git state** — `notebook_git` relation in `opalnote.db` (migration v2), `GitStore` wrapper in `src/store/git.rs`.
 2. **Settings surface** — `GET/PUT /api/notebooks/{id}/git` in `src/routes/git.rs`, plus manual `POST /api/notebooks/{id}/git/commit`.
 3. **Commit loop** — `spawn_commit_loop()` in `src/main.rs` ticks every minute, sweeps enabled notebooks, honors per-notebook interval, skips unchanged notebooks.
-4. **LFS client** — `clean()`, `smudge_pointers()`, `batch()`, `upload()` in `src/store/git.rs`; large files become pointer blobs at tree-build time, so commits never rewrite the working tree.
+4. **LFS client** — `clean()`, `smudge_pointers()`, `batch()`, `upload_lfs_objects()` in `src/store/git.rs`; large files become pointer blobs at tree-build time, so commits never rewrite the working tree, and a successful push mirrors the LFS cache to the remote.
 5. **Remote columns** — migration v3 adds `remote_url`, `remote_username`, `remote_token_encrypted` to `notebook_git`.
 6. **Interactions** — verified: trash outside notebooks, LFS pointer handling at commit time, thumbnails outside notebooks, agent tools unchanged.
 7. **Remote sync** — `GET/PUT /api/notebooks/{id}/git/remote` and `POST /api/notebooks/{id}/git/sync` in `src/routes/git.rs`, backed by grit's `Remote` (list/fetch/push) in `GitStore::sync`. Implemented, covered by local-remote tests; LFS object upload over HTTP still pending.
@@ -137,14 +138,23 @@ Module `src/store/git.rs` (Rust):
 - `smudge_pointers(notebook)`: parse pointers, copy from local cache → working
   tree; pointers whose object is not in the local cache are left alone (remote
   download is not implemented).
-- `batch(http, remote_url, token, operation, ptrs)`: Git LFS Batch API request
-  (`operation`, `transfers: ["basic"]`, `objects: [{oid,size}]`) with optional
-  bearer auth.
-- `upload(http, remote_url, token, ptrs, object_data)`: calls upload action,
-  streams object bytes to the upload URL, verifies 2xx. **Not wired yet** (see
-  non-goals).
+- `batch(client, remote_url, auth, operation, ptrs)`: Git LFS Batch API request
+  (`operation`, `transfers: ["basic"]`, `objects: [{oid,size}]`) POSTed to
+  `<remote-url>/info/lfs/objects/batch`, with `Accept:
+  application/vnd.git-lfs+json` and Basic auth from the configured credential —
+  never the token in the URL.
+- `upload_lfs_objects(notebook, remote_url, auth)`: collects the notebook's
+  `.git/lfs/objects/` cache (files are named by their SHA-256, sized from
+  disk), asks the batch endpoint which objects the remote is missing, and PUTs
+  only those. Each body streams from disk via `reqwest::blocking::Body::sized`
+  (Content-Length, not chunked); response-supplied upload headers (GitHub's
+  short-lived credentials) are forwarded, with the repository token as
+  fallback. HTTP(S) only — local `file://` remotes have no LFS endpoint and
+  return early. Called after every push whose tip the remote now shares; a
+  failure is logged and appended to the sync message but never fails the push,
+  and the next sync retries (the server dedups).
 - Streaming hash uses `std::fs::File` in 8 KiB chunks (never buffers a whole
-  large file); the Batch API bodies go through `reqwest`.
+  large file).
 
 `.gitattributes` is written at init and covers the ≥25 MB file types. Files
 below the size threshold are committed as regular blobs.
@@ -153,8 +163,9 @@ below the size threshold are committed as regular blobs.
 
 Remote sync is wired up end to end: `GitStore::sync` drives grit's `Remote`
 (`list_refs` → conditional `fetch` → `push`), exposed through
-`POST /api/notebooks/{id}/git/sync`. LFS object upload/download over HTTP is
-the one part still pending (see non-goals).
+`POST /api/notebooks/{id}/git/sync`, and a successful push also mirrors the
+local LFS cache to `<remote-url>/info/lfs/objects/batch` (LFS *download* on
+pull is still open — see non-goals).
 
 - **Credential source:** GitHub Fine-Grained Personal Access Token (PAT), created
   at GitHub Settings > Developer settings > Personal access tokens > Fine-grained
@@ -191,7 +202,9 @@ the one part still pending (see non-goals).
   wire. A token-carrying remote must parse as `https://github.com/owner/repo`.
 - **Network safety:** credentials are redacted from logs and error messages
   (`strip_token_from_url` on the way in); transport timeouts come from grit's
-  HTTP client defaults.
+  HTTP client defaults, and the LFS upload client sets a 30 s connect timeout
+  with proxies disabled (the credential goes direct, never through an ambient
+  proxy).
 
 **API (implemented):**
 
@@ -275,8 +288,9 @@ considered but dropped). `serde`/`serde_json` were already present.
 7. Remote push/pull (phase 2): GitHub Fine-Grained PAT over HTTPS, credential
    encrypted with key derived from `remote addr + username`, pull-first never
    force-push — implemented via grit `Remote` (`list_refs`/`fetch`/`push` with
-   force-with-lease), tested against a local bare remote. ✔ LFS object
-   upload/download over HTTP still open.
+   force-with-lease), tested against a local bare remote. ✔ LFS object upload
+   after push ✔ (batch API + streamed PUT, mock-server tested); LFS download
+   on pull still open.
 
 Each step has unit tests (tempfile-backed, like `src/store/mod.rs` tests).
 
@@ -309,3 +323,6 @@ Each step has unit tests (tempfile-backed, like `src/store/mod.rs` tests).
   rewrite working-tree files, which keeps `pending_changes` truthful for
   notebooks with large files (the old clean-then-smudge cycle reported
   perpetual changes and could leave pointer files on disk).
+- LFS upload after push lists the **whole local cache** and lets the server
+  decide what is missing (`batch` operation `upload`), rather than tracking
+  per-object upload state; a failed upload is retried by the next sync.

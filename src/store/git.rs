@@ -24,13 +24,13 @@ use grit_lib::remote::transfer::{FetchOptions, PushOptions, PushRefSpec};
 use grit_lib::remote::{ListRefsOptions, Remote};
 use grit_lib::repo::{InitOptions, Repository};
 use grit_lib::state::HeadState;
-use reqwest::Client;
+use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::system_db::{NotebookGitState, SystemDb};
 
@@ -173,6 +173,17 @@ fn decrypt_credential(remote_addr: &str, username: &str, encrypted: &str) -> Res
     Ok(String::from_utf8(plaintext)?)
 }
 
+/// The username half of the URL/Basic credential: GitHub accepts any user
+/// with a PAT as the password, and an empty configured name uses the
+/// conventional `x-access-token` placeholder.
+fn auth_username(username: &str) -> &str {
+    if username.trim().is_empty() {
+        "x-access-token"
+    } else {
+        username.trim()
+    }
+}
+
 /// Insert a plaintext token into an HTTPS URL as `username:password` userinfo.
 ///
 /// `https://github.com/user/repo.git` + `octocat` + `mytoken` →
@@ -190,11 +201,7 @@ fn insert_token_into_url(url: &str, username: &str, token: &str) -> Result<Strin
     let host = parsed
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("remote URL missing host"))?;
-    let user = if username.trim().is_empty() {
-        "x-access-token"
-    } else {
-        username.trim()
-    };
+    let user = auth_username(username);
     let mut new = url::Url::parse("https://placeholder.invalid")?;
     new.set_username(user)
         .map_err(|_| anyhow::anyhow!("invalid username"))?;
@@ -382,7 +389,6 @@ fn push_branch(
 pub struct GitStore {
     data_dir: PathBuf,
     system: std::sync::Arc<SystemDb>,
-    http: Client,
 }
 
 impl GitStore {
@@ -390,7 +396,6 @@ impl GitStore {
         Self {
             data_dir,
             system,
-            http: Client::new(),
         }
     }
 
@@ -537,9 +542,11 @@ impl GitStore {
 
         // Build the remote URL: an encrypted token becomes `user:token@`
         // userinfo, which grit's HTTP transport turns into a Basic header.
+        // `lfs_auth` carries the same credential for the LFS endpoint, which
+        // wants it as a header rather than in the URL.
         let base_url = strip_token_from_url(&state.remote_url)?;
-        let remote_url = if state.remote_token_encrypted.trim().is_empty() {
-            base_url.clone()
+        let (remote_url, lfs_auth) = if state.remote_token_encrypted.trim().is_empty() {
+            (base_url.clone(), None)
         } else {
             // Authenticated sync means a Fine-Grained PAT over HTTPS on GitHub.
             parse_github_repo(&base_url)?;
@@ -548,7 +555,9 @@ impl GitStore {
                 &state.remote_username,
                 &state.remote_token_encrypted,
             )?;
-            insert_token_into_url(&base_url, &state.remote_username, &token)?
+            let url = insert_token_into_url(&base_url, &state.remote_username, &token)?;
+            let user = auth_username(&state.remote_username).to_string();
+            (url, Some((user, token)))
         };
 
         // Make sure the repository exists, then commit any pending work so the
@@ -705,6 +714,27 @@ impl GitStore {
                     } else {
                         conflicts = true;
                         message = "branches have diverged; pull first".to_string();
+                    }
+                }
+            }
+
+            // The remote now points at the local tip (or already did): every
+            // LFS object our pointers reference has to reach the server too,
+            // or a clone gets pointers with no bytes. The batch API reports
+            // what the remote already holds, so this doubles as a retry after
+            // an earlier failure. A failed upload never fails the push.
+            if local_oid.is_some() && remote_oid == local_oid {
+                let auth = lfs_auth
+                    .as_ref()
+                    .map(|(user, token)| (user.as_str(), token.as_str()));
+                match upload_lfs_objects(&notebook, &base_url, auth) {
+                    Ok(0) => {}
+                    Ok(count) => {
+                        message.push_str(&format!("; uploaded {count} LFS object(s)"));
+                    }
+                    Err(err) => {
+                        tracing::warn!(notebook = notebook_id, error = %err, "lfs upload failed");
+                        message.push_str("; LFS upload failed; sync again to retry");
                     }
                 }
             }
@@ -1046,16 +1076,17 @@ struct BatchAction {
 }
 
 /// Call the Git LFS Batch API for `operation` ("upload" or "download") over a
-/// list of pointers. Returns the response objects (with actions when
-/// uploading).
-async fn batch(
-    http: &Client,
+/// list of pointers. The endpoint is `<remote-url>/info/lfs/objects/batch`;
+/// credentials travel in an Authorization header, never in the URL.
+fn batch(
+    client: &Client,
     remote_url: &str,
-    token: Option<&str>,
+    auth: Option<(&str, &str)>,
     operation: &str,
     ptrs: &[Pointer],
 ) -> Result<BatchResponse> {
-    let url = format!("{}/objects/batch", remote_url.trim_end_matches('/'));
+    let base = strip_token_from_url(remote_url)?;
+    let url = format!("{}/info/lfs/objects/batch", base.trim_end_matches('/'));
     let body = BatchRequest {
         operation,
         transfers: &["basic"],
@@ -1064,51 +1095,126 @@ async fn batch(
             .map(|p| BatchObject { oid: &p.oid, size: p.size })
             .collect(),
     };
-    let mut req = http.post(url).json(&body);
-    if let Some(token) = token.filter(|t| !t.is_empty()) {
-        req = req.bearer_auth(token);
+    let mut req = client
+        .post(&url)
+        .header("Accept", "application/vnd.git-lfs+json")
+        .json(&body);
+    if let Some((user, pass)) = auth {
+        req = req.basic_auth(user, Some(pass));
     }
-    let resp = req.send().await?;
+    let resp = req.send()?;
     let status = resp.status();
     if !status.is_success() {
         bail!("lfs batch {} returned {}", operation, status);
     }
-    Ok(resp.json().await?)
+    Ok(resp.json()?)
 }
 
-/// Upload LFS objects to a remote via the Batch API.
+/// Upload every object in the notebook's local LFS cache to the remote's LFS
+/// endpoint.
 ///
-/// For each pointer, the Batch API returns an upload action (href + headers).
-/// The object bytes are streamed to that URL and the SHA-256 of the response
-/// is implicitly verified by Git LFS on the server side; we additionally
-/// confirm the upload was accepted (2xx).
-pub async fn upload(
-    http: &Client,
+/// The batch request lists everything we hold; the server answers per object
+/// with an upload action, or with none when it already has the bytes — so only
+/// missing objects move, and a previously failed upload is retried by simply
+/// running again. Returns how many objects were uploaded. Remotes without an
+/// LFS endpoint (local `file://` paths, used by tests) are skipped.
+fn upload_lfs_objects(
+    notebook: &Path,
     remote_url: &str,
-    token: Option<&str>,
-    ptrs: &[Pointer],
-    object_data: &std::collections::HashMap<String, Vec<u8>>,
-) -> Result<()> {
-    if ptrs.is_empty() {
-        return Ok(());
+    auth: Option<(&str, &str)>,
+) -> Result<usize> {
+    let scheme = url::Url::parse(remote_url)
+        .map_err(|err| anyhow::anyhow!("invalid remote URL: {err}"))?
+        .scheme()
+        .to_string();
+    if scheme != "https" && scheme != "http" {
+        return Ok(0);
     }
-    let resp = batch(http, remote_url, token, "upload", ptrs).await?;
-    for obj in &resp.objects {
-        let Some(actions) = &obj.actions else {
+    let objects = collect_lfs_cache(notebook)?;
+    if objects.is_empty() {
+        return Ok(0);
+    }
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        // Deterministic direct connection: never route the credential through
+        // an ambient proxy the git transport itself would not have used.
+        .no_proxy()
+        .build()?;
+    let ptrs: Vec<Pointer> = objects.iter().map(|(ptr, _)| ptr.clone()).collect();
+    let response = batch(&client, remote_url, auth, "upload", &ptrs)?;
+    let mut uploaded = 0usize;
+    for (ptr, path) in &objects {
+        let Some(entry) = response.objects.iter().find(|o| o.oid == ptr.oid) else {
+            tracing::warn!(oid = %ptr.oid, "lfs batch response omitted the object");
             continue;
         };
-        let Some(data) = object_data.get(&obj.oid) else {
-            tracing::warn!(oid = %obj.oid, "no local data for lfs upload");
+        let Some(actions) = &entry.actions else {
+            continue; // the remote already has this object
+        };
+        upload_one(&client, auth, &actions.upload, ptr, path)?;
+        uploaded += 1;
+    }
+    Ok(uploaded)
+}
+
+/// Collect the notebook's local LFS cache as `(pointer, path)` pairs, sorted
+/// for a deterministic request. Cache files are named by their SHA-256 oid and
+/// their byte length is the pointer's size.
+fn collect_lfs_cache(notebook: &Path) -> Result<Vec<(Pointer, PathBuf)>> {
+    let root = lfs_root(notebook);
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut objects = Vec::new();
+    for path in walk_files(&root)? {
+        let Some(oid) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        let mut req = http.put(&actions.upload.href).body(data.clone());
-        for (k, v) in actions.upload.header.iter().flatten() {
-            req = req.header(k, v);
+        if oid.len() != 64 || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue; // stray file, not an object
         }
-        let resp = req.send().await?;
-        if !resp.status().is_success() {
-            bail!("lfs upload of {} returned {}", obj.oid, resp.status());
+        let size = std::fs::metadata(&path)?.len();
+        objects.push((Pointer { oid: oid.to_string(), size }, path));
+    }
+    objects.sort_by(|a, b| a.0.oid.cmp(&b.0.oid));
+    Ok(objects)
+}
+
+/// PUT one object to the action URL the batch response handed out. The bytes
+/// stream from disk with a known length, so the request carries a
+/// Content-Length instead of chunked transfer encoding.
+fn upload_one(
+    client: &Client,
+    auth: Option<(&str, &str)>,
+    action: &BatchAction,
+    ptr: &Pointer,
+    path: &Path,
+) -> Result<()> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("opening lfs object {}", path.display()))?;
+    let mut req = client
+        .put(&action.href)
+        .header("Content-Type", "application/octet-stream")
+        .body(reqwest::blocking::Body::sized(file, ptr.size));
+    for (key, value) in action.header.iter().flatten() {
+        req = req.header(key, value);
+    }
+    // The batch response may carry short-lived upload credentials (GitHub
+    // issues them); only fall back to the repository token when it does not.
+    let has_auth = action.header.as_ref().is_some_and(|header| {
+        header
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case("authorization"))
+    });
+    if !has_auth {
+        if let Some((user, pass)) = auth {
+            req = req.basic_auth(user, Some(pass));
         }
+    }
+    let resp = req.send()?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("lfs upload of {} returned {}", ptr.oid, status);
     }
     Ok(())
 }
@@ -1440,5 +1546,189 @@ mod tests {
 
         // Non-HTTPS is rejected: the token only ever goes into an HTTPS URL.
         assert!(insert_token_into_url("http://github.com/o/r.git", "u", "t").is_err());
+    }
+
+    /// One recorded HTTP request from the mock LFS server.
+    struct RecordedRequest {
+        /// Request line, e.g. `POST /owner/repo.git/info/lfs/objects/batch HTTP/1.1`.
+        line: String,
+        headers: String,
+        body: Vec<u8>,
+    }
+
+    /// Minimal raw-HTTP Git LFS server on loopback: answers the batch endpoint
+    /// with an upload action per requested object and records every request.
+    fn spawn_lfs_mock() -> (String, std::sync::Arc<std::sync::Mutex<Vec<RecordedRequest>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = recorded.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let sink = sink.clone();
+                std::thread::spawn(move || {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        // Read until the header block is complete.
+                        let header_end = loop {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos;
+                            }
+                            match stream.read(&mut chunk) {
+                                Ok(0) => return,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                Err(_) => return,
+                            }
+                        };
+                        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let content_length = headers
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|value| value.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        let body_start = header_end + 4;
+                        while buf.len() < body_start + content_length {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => return,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                Err(_) => return,
+                            }
+                        }
+                        let body = buf[body_start..body_start + content_length].to_vec();
+                        let line = headers.lines().next().unwrap_or("").to_string();
+                        buf.drain(..body_start + content_length);
+
+                        let mut parts = line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("");
+                        sink.lock().unwrap().push(RecordedRequest {
+                            line: line.clone(),
+                            headers,
+                            body: body.clone(),
+                        });
+
+                        if method == "POST" && path.ends_with("/info/lfs/objects/batch") {
+                            let requested: serde_json::Value = serde_json::from_slice(&body)
+                                .unwrap_or_else(|_| serde_json::json!({}));
+                            let actions: Vec<serde_json::Value> = requested
+                                .get("objects")
+                                .and_then(|objects| objects.as_array())
+                                .cloned()
+                                .unwrap_or_default()
+                                .iter()
+                                .map(|object| {
+                                    serde_json::json!({
+                                        "oid": object["oid"],
+                                        "size": object["size"],
+                                        "actions": { "upload": {
+                                            "href": format!("http://{addr}/upload/{}", object["oid"]),
+                                            "header": { "X-Mock-Upload": "1" },
+                                        }},
+                                    })
+                                })
+                                .collect();
+                            let response = serde_json::json!({ "objects": actions }).to_string();
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.git-lfs+json\r\nContent-Length: {}\r\n\r\n{}",
+                                response.len(),
+                                response
+                            );
+                        } else {
+                            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                        }
+                        let _ = stream.flush();
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}/owner/repo.git"), recorded)
+    }
+
+    #[test]
+    fn lfs_upload_streams_objects_to_the_batch_endpoint() {
+        let dir = tempdir().unwrap();
+        let store = make_store(&dir);
+        let notebook = store.notebook_dir("nb").unwrap();
+        std::fs::create_dir_all(&notebook).unwrap();
+
+        // One object in the local cache, named by its SHA-256.
+        let content = b"large-lfs-object-bytes";
+        let oid = {
+            let seed = notebook.join("seed.bin");
+            std::fs::write(&seed, content).unwrap();
+            let oid = stream_sha256(&seed).unwrap();
+            std::fs::remove_file(seed).unwrap();
+            oid
+        };
+        let object_path = lfs_object_path(&lfs_root(&notebook), &oid);
+        std::fs::create_dir_all(object_path.parent().unwrap()).unwrap();
+        std::fs::write(&object_path, content).unwrap();
+
+        let (remote_url, recorded) = spawn_lfs_mock();
+        let uploaded =
+            upload_lfs_objects(&notebook, &remote_url, Some(("octocat", "github_pat_test")))
+                .unwrap();
+        assert_eq!(uploaded, 1);
+
+        let recorded = recorded.lock().unwrap();
+        let batch = recorded
+            .iter()
+            .find(|request| request.line.starts_with("POST "))
+            .expect("batch request");
+        assert!(
+            batch.line.contains("/owner/repo.git/info/lfs/objects/batch"),
+            "{}",
+            batch.line
+        );
+        assert!(
+            batch
+                .headers
+                .to_ascii_lowercase()
+                .contains("authorization: basic "),
+            "{}",
+            batch.headers
+        );
+        let batch_body = String::from_utf8_lossy(&batch.body).to_string();
+        assert!(batch_body.contains("\"operation\":\"upload\""), "{batch_body}");
+        assert!(batch_body.contains(&oid), "{batch_body}");
+
+        let put = recorded
+            .iter()
+            .find(|request| request.line.starts_with("PUT "))
+            .expect("upload request");
+        assert!(put.line.contains(&oid), "{}", put.line);
+        assert_eq!(put.body, content.to_vec());
+        // The batch action's headers are forwarded to the upload request.
+        assert!(
+            put.headers.to_ascii_lowercase().contains("x-mock-upload: 1"),
+            "{}",
+            put.headers
+        );
+    }
+
+    #[test]
+    fn lfs_upload_skips_remotes_without_an_lfs_endpoint() {
+        let dir = tempdir().unwrap();
+        let store = make_store(&dir);
+        let notebook = store.notebook_dir("nb").unwrap();
+        std::fs::create_dir_all(&notebook).unwrap();
+
+        // Local (file://) remotes have no LFS endpoint: nothing is attempted.
+        assert_eq!(
+            upload_lfs_objects(&notebook, "file:///tmp/remote.git", None).unwrap(),
+            0
+        );
+
+        // An http remote with an empty cache returns early without a request.
+        let (remote_url, recorded) = spawn_lfs_mock();
+        assert_eq!(upload_lfs_objects(&notebook, &remote_url, None).unwrap(), 0);
+        assert!(recorded.lock().unwrap().is_empty());
     }
 }
