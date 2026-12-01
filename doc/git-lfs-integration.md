@@ -132,13 +132,53 @@ below the size threshold are committed as regular blobs.
 
 Phase 1 (this plan) = local client: init, commit, status, LFS pointer handling,
 `.gitattributes` rules. Remote push/pull and LFS upload/download over HTTP are
-designed for but **not wired up** in phase 1. When a remote is configured later,
-the flow is: `upload_objects` (via Batch API) → `gix` push → on fetch,
-`pull` then `smudge` pointer files back from `.git/lfs/objects/` or the remote.
+designed for but **not wired up** in phase 1.
 
-The DB records `remote_url`, `remote_username`, `remote_token_encrypted`
-(same encryption pattern as the agent key) so the phase 2 work has a durable
-home. Those columns were added in migration v3 (see §7).
+**Remote design (GitHub Fine-Grained PAT over HTTPS only):**
+
+- **Credential source:** GitHub Fine-Grained Personal Access Token (PAT), created
+  at GitHub Settings > Developer settings > Personal access tokens > Fine-grained
+  tokens. The token is scoped to a single repository with `Contents: Read and
+  write` (or Read-only for pull-only notebooks).
+- **Remote URL format:** `https://<TOKEN>@github.com/<USERNAME>/<REPO_NAME>.git`
+  — the token is embedded in the URL userinfo, transmitted over HTTPS only.
+  No `git://`, `ssh://`, or `file://` schemes are accepted.
+- **Credential storage (best effort, not strong security):** The PAT is stored
+  encrypted in `notebook_git.remote_token_encrypted`. The encryption key is
+  derived server-side from `remote git addr + username` (e.g. a KDF over
+  `https://github.com/<USERNAME>/<REPO_NAME>.git:<USERNAME>`). This is **not**
+  strong security — anyone who can derive the same key can decrypt — but it
+  ensures the token is never stored in plain text in `opalnote.db`.
+- **Remote columns:** `remote_url` (the full HTTPS URL with token userinfo),
+  `remote_username`, and `remote_token_encrypted` (the encrypted PAT) were added
+  to `notebook_git` in migration v3 (see §7).
+- **Sync flow:** `fetch` from remote → merge into a temp ref → if no conflicts,
+  fast-forward or merge into the local branch → push local changes. Pull-first,
+  never force-push. Merge conflicts are surfaced to the user and abort the sync
+  without auto-resolving.
+- **Direction:** Push, pull, or both, selected per sync call.
+- **Network safety:** Hard timeouts per sync (e.g., 30s connect, 120s total);
+  credentials are redacted from logs and error messages; redirects are limited
+  to the same host.
+
+**API (planned, not yet implemented):**
+
+```
+GET /api/notebooks/{id}/git/remote
+  → { remoteUrl, remoteUsername, hasCredential, lastSyncAt, lastSyncStatus, syncError? }
+
+PUT /api/notebooks/{id}/git/remote
+  → body { remoteUrl, remoteUsername, remoteTokenEncrypted }
+
+POST /api/notebooks/{id}/git/sync
+  → body { direction: "push" | "pull" | "both" }
+  → { synced: bool, localSha, remoteSha, conflicts: [] }
+```
+
+The sync endpoint decrypts the PAT using the key derived from
+`remote addr + username`, then performs the git operation via `gix` + `reqwest`
+over HTTPS. A failed sync logs the error (without the token) and leaves
+`enabled` intact for retry.
 
 ### 6. Interaction with existing flows
 
@@ -192,7 +232,9 @@ client in the binary beyond what LFS needs (`reqwest`).
 4. LFS clean/smudge + batch API (download/upload), streaming. ✔
 5. Settings API + per-notebook Settings → Git section. ✔ (server API only)
 6. Manual "Commit now" + pending-changes indicator. ✔ (server API only)
-7. Optional phase 2: remote push/pull + LFS upload. (not started)
+7. Remote push/pull + LFS upload/download (phase 2): GitHub Fine-Grained PAT
+   over HTTPS, credential encrypted with key derived from `remote addr +
+   username`, pull-first never force-push. (not started)
 
 Each step has unit tests (tempfile-backed, like `src/store/mod.rs` tests).
 
@@ -208,3 +250,11 @@ Each step has unit tests (tempfile-backed, like `src/store/mod.rs` tests).
   from `OPALNOTE_GIT_LFS_THRESHOLD_BYTES` (default 25 MiB).
 - `src/store/git.rs` was chosen over the planned `src/git_lfs.rs` to keep
   git-related code co-located; this is an internal detail.
+- Remote sync uses **GitHub Fine-Grained PAT over HTTPS only** — no SSH, no
+  `git://`, no generic Git remote. Token scoped to a single repo with
+  `Contents: Read and write`.
+- Remote credentials are encrypted server-side with a key derived from
+  `remote addr + username`; this is **best effort only** — not strong security
+  but avoids plaintext storage in `opalnote.db`.
+- Pull-first, never force-push; merge conflicts abort the sync and are surfaced
+  to the user.
