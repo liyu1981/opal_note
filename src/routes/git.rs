@@ -79,6 +79,14 @@ pub struct SyncApiResponse {
     pub message: String,
 }
 
+/// The state reported for a notebook that has never touched git: every field
+/// default and `enabled` off. A partial update must not silently turn git on.
+fn initial_git_state(id: &str) -> NotebookGitState {
+    let mut state = NotebookGitState::enabled_defaults(id);
+    state.enabled = false;
+    state
+}
+
 pub async fn get(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -92,7 +100,9 @@ pub async fn get(
             if !store.notebook_exists(&id)? {
                 return Ok(None);
             }
-            Ok(git.state(&id)?)
+            Ok(Some(
+                git.state(&id)?.unwrap_or_else(|| initial_git_state(&id)),
+            ))
         },
         AppError::Internal,
     )
@@ -119,6 +129,12 @@ pub async fn put(
     Path(id): Path<String>,
     Json(body): Json<GitUpdateRequest>,
 ) -> ApiResult<Json<GitStateResponse>> {
+    // A malformed URL is the caller's mistake: report it as a 400 with the
+    // reason instead of a generic internal error.
+    if let Some(url) = &body.remote_url {
+        crate::store::git::strip_token_from_url(url)
+            .map_err(|err| AppError::bad_request(err.to_string()))?;
+    }
     let store = state.store.clone();
     let git = state.git.clone();
     let git_after = git.clone();
@@ -128,9 +144,9 @@ pub async fn put(
             if !store.notebook_exists(&id)? {
                 return Ok(None);
             }
-            let mut current = git.state(&id)?.unwrap_or_else(|| {
-                NotebookGitState::enabled_defaults(&id)
-            });
+            let mut current = git
+                .state(&id)?
+                .unwrap_or_else(|| initial_git_state(&id));
             if let Some(enabled) = body.enabled {
                 current.enabled = enabled;
                 // Creating the repo is lazy; it happens on first commit.
@@ -154,10 +170,15 @@ pub async fn put(
                 current.remote_username = username;
             }
             if let Some(token) = body.remote_token {
-                let base_url = current.remote_url.clone();
-                let username = current.remote_username.clone();
-                current.remote_token_encrypted =
-                    crate::store::git::encrypt_credential(&base_url, &username, &token)?;
+                if token.is_empty() {
+                    // An empty token forgets the stored credential.
+                    current.remote_token_encrypted = String::new();
+                } else {
+                    let base_url = current.remote_url.clone();
+                    let username = current.remote_username.clone();
+                    current.remote_token_encrypted =
+                        crate::store::git::encrypt_credential(&base_url, &username, &token)?;
+                }
             }
             git.save_state(&id, &current)?;
             Ok(Some(current))
@@ -194,7 +215,9 @@ pub async fn remote_get(
             if !store.notebook_exists(&id)? {
                 return Ok(None);
             }
-            Ok(git.state(&id)?)
+            Ok(Some(
+                git.state(&id)?.unwrap_or_else(|| initial_git_state(&id)),
+            ))
         },
         AppError::Internal,
     )
@@ -213,6 +236,12 @@ pub async fn remote_put(
     Path(id): Path<String>,
     Json(body): Json<RemoteUpdateRequest>,
 ) -> ApiResult<Json<RemoteResponse>> {
+    // A malformed URL is the caller's mistake: report it as a 400 with the
+    // reason instead of a generic internal error.
+    if let Some(url) = &body.remote_url {
+        crate::store::git::strip_token_from_url(url)
+            .map_err(|err| AppError::bad_request(err.to_string()))?;
+    }
     let store = state.store.clone();
     let git = state.git.clone();
     let outcome = db_call(
@@ -220,9 +249,9 @@ pub async fn remote_put(
             if !store.notebook_exists(&id)? {
                 return Ok(None);
             }
-            let mut current = git.state(&id)?.unwrap_or_else(|| {
-                NotebookGitState::enabled_defaults(&id)
-            });
+            let mut current = git
+                .state(&id)?
+                .unwrap_or_else(|| initial_git_state(&id));
             if let Some(url) = body.remote_url {
                 current.remote_url = crate::store::git::strip_token_from_url(&url)?;
             }
@@ -230,10 +259,15 @@ pub async fn remote_put(
                 current.remote_username = username;
             }
             if let Some(token) = body.remote_token {
-                let base_url = current.remote_url.clone();
-                let username = current.remote_username.clone();
-                current.remote_token_encrypted =
-                    crate::store::git::encrypt_credential(&base_url, &username, &token)?;
+                if token.is_empty() {
+                    // An empty token forgets the stored credential.
+                    current.remote_token_encrypted = String::new();
+                } else {
+                    let base_url = current.remote_url.clone();
+                    let username = current.remote_username.clone();
+                    current.remote_token_encrypted =
+                        crate::store::git::encrypt_credential(&base_url, &username, &token)?;
+                }
             }
             git.save_state(&id, &current)?;
             Ok(Some(current))
@@ -306,7 +340,10 @@ pub async fn commit(
             }
             Ok(sha)
         },
-        AppError::Internal,
+        |err| {
+            tracing::warn!(error = %err, "git commit failed");
+            AppError::bad_request(err.to_string())
+        },
     )
     .await?;
 
@@ -346,7 +383,10 @@ pub async fn sync(
             }
             git.sync(&id, body.direction)
         },
-        AppError::Internal,
+        |err| {
+            tracing::warn!(error = %err, "git sync failed");
+            AppError::bad_request(err.to_string())
+        },
     )
     .await?;
 

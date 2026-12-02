@@ -424,3 +424,47 @@ export type BlockHit = {
   note_path: string;
   block: BlockOverview;
 };
+
+/** Per-notebook git state (`GET/PUT /notebooks/{id}/git`). */
+export interface GitState {
+  enabled: boolean;
+  git_user_name: string;
+  git_user_email: string;
+  interval_minutes: number;
+  /** Epoch seconds; 0 when never committed. */
+  last_commit_at: number;
+  last_commit_sha: string;
+  pending_changes: boolean;
+  remote_url: string;
+  remote_username: string;
+  /** Whether a token is stored; the token itself is never returned. */
+  has_credential: boolean;
+}
+
+/** Partial update for `PUT /notebooks/{id}/git`; omitted fields stay as they are. */
+export interface GitUpdate {
+  enabled?: boolean;
+  git_user_name?: string;
+  git_user_email?: string;
+  interval_minutes?: number;
+  remote_url?: string;
+  remote_username?: string;
+  /** Plaintext PAT; an empty string forgets the stored one. */
+  remote_token?: string;
+}
+
+export interface GitCommitResult {
+  committed: boolean;
+  sha: string | null;
+}
+
+export type GitSyncDirection = "pull" | "push" | "both";
+
+export interface GitSyncResult {
+  synced: boolean;
+  direction: string;
+  local_sha: string;
+  remote_sha: string;
+  conflicts: boolean;
+  message: string;
+}

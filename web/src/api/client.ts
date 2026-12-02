@@ -7,6 +7,11 @@ import type {
   BlockOverview,
   BlockTarget,
   BackgroundList,
+  GitCommitResult,
+  GitState,
+  GitSyncDirection,
+  GitSyncResult,
+  GitUpdate,
   GraphData,
   Health,
   JournalPage,
@@ -620,6 +625,27 @@ export const api = {
     request<Record<string, unknown>>("/settings", {
       method: "PUT",
       body: JSON.stringify(settings),
+    }),
+
+  gitState: (notebookId: string) =>
+    request<GitState>(`/notebooks/${encode(notebookId)}/git`),
+
+  updateGit: (notebookId: string, body: GitUpdate) =>
+    request<GitState>(`/notebooks/${encode(notebookId)}/git`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+
+  commitGit: (notebookId: string, message?: string) =>
+    request<GitCommitResult>(`/notebooks/${encode(notebookId)}/git/commit`, {
+      method: "POST",
+      body: JSON.stringify(message ? { message } : {}),
+    }),
+
+  syncGit: (notebookId: string, direction: GitSyncDirection) =>
+    request<GitSyncResult>(`/notebooks/${encode(notebookId)}/git/sync`, {
+      method: "POST",
+      body: JSON.stringify({ direction }),
     }),
 
   query: (script: string, params: Record<string, unknown> = {}) =>

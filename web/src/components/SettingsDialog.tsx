@@ -54,6 +54,7 @@ import {
 } from "../lib/backgroundOptions";
 import { endSession, hasSession, startSession } from "../lib/session";
 import { BackgroundPreview } from "./BackgroundPreview";
+import { GitTab } from "./GitTab";
 import { OpalLogo } from "./OpalLogo";
 import {
   journalPluginsRevisionAtom,
@@ -72,6 +73,7 @@ type Tab =
   | "shortcuts"
   | "trash"
   | "files"
+  | "git"
   | "connection"
   | "index"
   | "plugins"
@@ -113,6 +115,11 @@ const TABS: Array<{ id: Tab; label: string; description: string }> = [
     id: "files",
     label: "Files",
     description: "Upload limits for images, media and documents.",
+  },
+  {
+    id: "git",
+    label: "Git",
+    description: "Periodic commits and the GitHub remote for this notebook.",
   },
   {
     id: "connection",
@@ -535,6 +542,7 @@ export function SettingsDialog() {
                 error={fontError}
               />
             )}
+            {tab === "git" && <GitTab />}
             {tab === "connection" && (
               <ConnectionTab
                 token={tokenDraft}

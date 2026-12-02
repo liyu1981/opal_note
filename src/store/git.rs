@@ -79,7 +79,11 @@ pub struct Pointer {
 }
 
 /// Direction of a remote sync operation.
+///
+/// Serde speaks lowercase (`"pull"`/`"push"`/`"both"`), matching [`FromStr`]
+/// and [`Display`](Self::fmt) and the documented API shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SyncDirection {
     Pull,
     Push,
@@ -1523,6 +1527,20 @@ mod tests {
         assert!(!out.synced, "{}", out.message);
         assert!(!out.conflicts, "{}", out.message);
         assert!(out.message.contains("pull first"), "{}", out.message);
+    }
+
+    /// The sync endpoint speaks lowercase direction names (documented shape);
+    /// the settings UI sends them verbatim.
+    #[test]
+    fn sync_direction_serde_is_lowercase() {
+        assert_eq!(
+            serde_json::to_string(&SyncDirection::Both).unwrap(),
+            "\"both\""
+        );
+        let parsed: SyncDirection = serde_json::from_str("\"pull\"").unwrap();
+        assert_eq!(parsed, SyncDirection::Pull);
+        let parsed: SyncDirection = serde_json::from_str("\"push\"").unwrap();
+        assert_eq!(parsed, SyncDirection::Push);
     }
 
     #[test]
