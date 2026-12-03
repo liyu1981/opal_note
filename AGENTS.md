@@ -818,7 +818,11 @@ web/
 - An orphan page is an empty body with zero resolved backlinks. The Clean
   action loads `GET /notebooks/{id}/orphans`, shows a custom confirmation
   dialog and deletes selected files through the normal note DELETE route (so
-  they land in the trash). Do not bypass the trash path.
+  they land in the trash). Do not bypass the trash path. Cleanup never offers
+  today's journal page (`journals/<today>.md`): it is empty by definition
+  until the day is written, and the filter lives in `OrphanDialog` with the
+  browser's `todayKey()` — the same clock that created the page — not on the
+  server, whose date can differ across timezones.
 - `TrashView` is the global `/<notebook>/trash` bin (also the bare `/trash`
   fallback when no notebook exists, and `nav.trash` in the command
   palette/sidebar). It lists pages, journals, assets and notebooks, previews

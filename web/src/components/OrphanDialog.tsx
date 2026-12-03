@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import { api } from "../api/client";
 import type { PageOverview } from "../api/types";
-import { formatJournalDate } from "../lib/journal";
+import { formatJournalDate, todayKey } from "../lib/journal";
 import {
   IconCalendar,
   IconFile,
@@ -32,8 +32,14 @@ export function OrphanDialog({
       .listOrphans(notebookId)
       .then((found) => {
         if (cancelled) return;
-        setPages(found);
-        setSelected(new Set(found.map((page) => page.id)));
+        // Today's journal starts empty with no backlinks, so it always reads
+        // as an orphan — never offer it for cleanup. The same clock that
+        // created it (`ensureJournalPage`) decides which day it is, so this
+        // matches the file exactly even when the server's date differs.
+        const today = `journals/${todayKey()}.md`;
+        const cleanable = found.filter((page) => page.id !== today);
+        setPages(cleanable);
+        setSelected(new Set(cleanable.map((page) => page.id)));
         setError(null);
       })
       .catch((cause) => {
