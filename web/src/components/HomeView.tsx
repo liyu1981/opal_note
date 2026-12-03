@@ -321,8 +321,8 @@ export function HomeView() {
     <main className="min-h-0 flex-1 overflow-y-auto bg-transparent">
       <div className="mx-auto w-full max-w-5xl space-y-6 px-6 py-6">
         <section>
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1">
+          <div className="mb-2 flex flex-nowrap items-center justify-between gap-2">
+            <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
                 onClick={() => setDayOffset((offset) => Math.min(DAY_WINDOW, offset + 1))}
@@ -347,8 +347,11 @@ export function HomeView() {
                 <IconChevron className="h-3.5 w-3.5 -rotate-90" />
               </button>
             </div>
-            <div className="flex items-center gap-3">
-              <span className="font-mono text-[14px] text-faint">
+            <div className="flex shrink-0 items-center gap-3">
+              {/* The card below repeats this date as its heading, so on
+                  phones the row keeps the stepper and the action on one
+                  line instead of wrapping. */}
+              <span className="hidden font-mono text-[14px] text-faint sm:inline">
                 {formatJournalDate(dayKeyOffset(dayOffset))}
               </span>
               <button
