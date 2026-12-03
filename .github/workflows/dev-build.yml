@@ -34,7 +34,14 @@ jobs:
             web/pnpm-lock.yaml
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@1.100.1
+        # Plain rustup instead of dtolnay/rust-toolchain@<version>: that
+        # action's version refs are git branches, and there is no `1.100.1`
+        # branch (only `1.100` / `1.100.0`), so the ref fails to resolve.
+        # The runner ships rustup; install the exact toolchain Cargo.toml
+        # requires (rust-version).
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup default 1.100.1
 
       - name: Set up Zig (shared markdown parser)
         uses: mlugg/setup-zig@v2
