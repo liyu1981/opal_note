@@ -8,6 +8,7 @@ export const ENDPOINT_PRESETS = [
   { label: "OpenCode Zen", url: "https://opencode.ai/zen/v1" },
   { label: "OpenAI", url: "https://api.openai.com/v1" },
   { label: "DeepSeek", url: "https://api.deepseek.com/v1" },
+  { label: "NVIDIA NIM", url: "https://integrate.api.nvidia.com/v1" },
 ] as const;
 
 const trigger =
@@ -23,8 +24,8 @@ function sameEndpoint(left: string, right: string): boolean {
 
 /**
  * Dropdown beside the base-URL field that fills a well-known OpenAI-compatible
- * endpoint, so connecting to OpenRouter / OpenCode Zen / OpenAI / DeepSeek does
- * not require remembering the path.
+ * endpoint, so connecting to OpenRouter / OpenCode Zen / OpenAI / DeepSeek /
+ * NVIDIA NIM does not require remembering the path.
  *
  * Keyboard: the trigger opens with Enter/Space/ArrowDown; ArrowUp/ArrowDown (and
  * Home/End) move through the list, Escape or Tab closes it, and picking an entry
