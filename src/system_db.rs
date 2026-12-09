@@ -281,23 +281,7 @@ impl SystemDb {
         let Some(row) = rows.rows.first() else {
             return Ok(None);
         };
-        Ok(Some(NotebookGitState {
-            notebook: row.get(0).and_then(DataValue::get_str).unwrap_or_default().to_string(),
-            enabled: row.get(1).and_then(DataValue::get_bool).unwrap_or(false),
-            git_user_name: row.get(2).and_then(DataValue::get_str).unwrap_or_default().to_string(),
-            git_user_email: row.get(3).and_then(DataValue::get_str).unwrap_or_default().to_string(),
-            interval_minutes: row.get(4).and_then(DataValue::get_int).unwrap_or(5),
-            last_commit_at: row.get(5).and_then(DataValue::get_float).unwrap_or(0.0),
-            last_commit_sha: row.get(6).and_then(DataValue::get_str).unwrap_or_default().to_string(),
-            updated_at: row.get(7).and_then(DataValue::get_float).unwrap_or(0.0),
-            remote_url: row.get(8).and_then(DataValue::get_str).unwrap_or_default().to_string(),
-            remote_username: row.get(9).and_then(DataValue::get_str).unwrap_or_default().to_string(),
-            remote_token_encrypted: row
-                .get(10)
-                .and_then(DataValue::get_str)
-                .unwrap_or_default()
-                .to_string(),
-        }))
+        Ok(Some(row_to_notebook_git_state(row)))
     }
 
     /// All notebooks with git enabled, for the commit loop to sweep.
@@ -307,27 +291,7 @@ impl SystemDb {
             params([("enabled", DataValue::from(true))]),
             ScriptMutability::Immutable,
         )?;
-        Ok(rows
-            .rows
-            .iter()
-            .map(|row| NotebookGitState {
-                notebook: row.get(0).and_then(DataValue::get_str).unwrap_or_default().to_string(),
-                enabled: row.get(1).and_then(DataValue::get_bool).unwrap_or(false),
-                git_user_name: row.get(2).and_then(DataValue::get_str).unwrap_or_default().to_string(),
-                git_user_email: row.get(3).and_then(DataValue::get_str).unwrap_or_default().to_string(),
-                interval_minutes: row.get(4).and_then(DataValue::get_int).unwrap_or(5),
-                last_commit_at: row.get(5).and_then(DataValue::get_float).unwrap_or(0.0),
-                last_commit_sha: row.get(6).and_then(DataValue::get_str).unwrap_or_default().to_string(),
-                updated_at: row.get(7).and_then(DataValue::get_float).unwrap_or(0.0),
-                remote_url: row.get(8).and_then(DataValue::get_str).unwrap_or_default().to_string(),
-                remote_username: row.get(9).and_then(DataValue::get_str).unwrap_or_default().to_string(),
-                remote_token_encrypted: row
-                    .get(10)
-                    .and_then(DataValue::get_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            })
-            .collect())
+        Ok(rows.rows.iter().map(|row| row_to_notebook_git_state(row)).collect())
     }
 
     /// Insert or replace per-notebook git state.
@@ -362,6 +326,7 @@ impl SystemDb {
         Ok(())
     }
 
+    #[allow(dead_code)]
     /// Remove per-notebook git state (leaves the `.git` folder in place).
     pub fn delete_notebook_git(&self, notebook: &str) -> Result<()> {
         self.run(
@@ -370,6 +335,27 @@ impl SystemDb {
             ScriptMutability::Mutable,
         )?;
         Ok(())
+    }
+}
+
+/// Map a query result row to [`NotebookGitState`].
+fn row_to_notebook_git_state(row: &[DataValue]) -> NotebookGitState {
+    NotebookGitState {
+        notebook: row.first().and_then(DataValue::get_str).unwrap_or_default().to_string(),
+        enabled: row.get(1).and_then(DataValue::get_bool).unwrap_or(false),
+        git_user_name: row.get(2).and_then(DataValue::get_str).unwrap_or_default().to_string(),
+        git_user_email: row.get(3).and_then(DataValue::get_str).unwrap_or_default().to_string(),
+        interval_minutes: row.get(4).and_then(DataValue::get_int).unwrap_or(5),
+        last_commit_at: row.get(5).and_then(DataValue::get_float).unwrap_or(0.0),
+        last_commit_sha: row.get(6).and_then(DataValue::get_str).unwrap_or_default().to_string(),
+        updated_at: row.get(7).and_then(DataValue::get_float).unwrap_or(0.0),
+        remote_url: row.get(8).and_then(DataValue::get_str).unwrap_or_default().to_string(),
+        remote_username: row.get(9).and_then(DataValue::get_str).unwrap_or_default().to_string(),
+        remote_token_encrypted: row
+            .get(10)
+            .and_then(DataValue::get_str)
+            .unwrap_or_default()
+            .to_string(),
     }
 }
 

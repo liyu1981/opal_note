@@ -415,6 +415,7 @@ pub const NOTEBOOK_GIT_PUT: &str = r#"
 :put notebook_git {notebook => enabled, git_user_name, git_user_email, interval_minutes, last_commit_at, last_commit_sha, updated_at, remote_url, remote_username, remote_token_encrypted}
 "#;
 
+#[allow(dead_code)]
 pub const NOTEBOOK_GIT_DELETE: &str = r#"
 ?[notebook] := *notebook_git{notebook}, notebook = $notebook
 :rm notebook_git {notebook}

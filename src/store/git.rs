@@ -34,8 +34,6 @@ use std::time::{Duration, SystemTime};
 
 use crate::system_db::{NotebookGitState, SystemDb};
 
-/// Default commit interval in minutes when enabling git for a notebook.
-pub const DEFAULT_INTERVAL_MINUTES: i64 = 5;
 /// Files at or above this size are stored via Git LFS pointers instead of
 /// regular blobs. Overridable via `OPALNOTE_GIT_LFS_THRESHOLD_BYTES`.
 pub const DEFAULT_LFS_THRESHOLD_BYTES: u64 = 25 * 1024 * 1024;
@@ -435,6 +433,7 @@ impl GitStore {
         self.system.notebooks_git_enabled()
     }
 
+    #[allow(dead_code)]
     /// Whether a `.git` folder exists for this notebook.
     pub fn is_initialized(&self, notebook_id: &str) -> Result<bool> {
         Ok(self.git_dir(notebook_id)?.is_dir())
@@ -510,6 +509,7 @@ impl GitStore {
         }
     }
 
+    #[allow(dead_code)]
     /// Restore LFS pointer files in the working tree to their real bytes from
     /// the local LFS object cache. Objects the local cache does not have (the
     /// remote's, not yet downloadable) stay as pointers.
