@@ -33,3 +33,9 @@ web/*.tsbuildinfo
 /vendor/lutez/zig-out/
 /vendor/lutez/.zig-cache/
 web/public/lutez.wasm
+
+# atrain local state
+/.atrain/
+*.db-wal
+*.db-shm
+
